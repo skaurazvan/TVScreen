@@ -1,0 +1,2071 @@
+diff --git a/cmd/doubletake/main.go b/cmd/doubletake/main.go
+index f1e320e..33ee6bc 100644
+--- a/cmd/doubletake/main.go
++++ b/cmd/doubletake/main.go
+@@ -145,7 +145,17 @@ func main() {
+ 	x11WindowID := flag.String("x11-window-id", "", "X11 window id to capture, decimal or 0xhex")
+ 	x11WindowName := flag.String("x11-window-name", "", "X11 window name to capture; prefer -x11-window-id")
+ 	noCursor := flag.Bool("no-cursor", false, "Don't show the mouse cursor in the captured video")
++	display := flag.String("display", "", "Windows display to capture, e.g. \\\\.\\DISPLAY2 (default: the primary one)")
++	compatible := flag.Bool("compatible-capture", false, "Windows: use the slower GDI screen capture")
++	pairOnly := flag.Bool("pair-only", false, "Exit after pairing")
++	quitOnStdinEOF := flag.Bool("quit-on-stdin-eof", false, "Stop cleanly when stdin is closed")
++	swapAudio := flag.Bool("swap-audio-layout", false, "Use the other sound setup, for receivers that stay silent")
++	scan := flag.Bool("scan", false, "Print receivers as JSON lines until stopped")
+ 	flag.Parse()
++	if *scan {
++		runScan(*quitOnStdinEOF)
++		return
++	}
+ 	if *showVersion {
+ 		fmt.Printf("doubletake %s\n", version.String())
+ 		return
+@@ -217,6 +227,7 @@ func main() {
+ 	airplay.SetTargetLatency(time.Duration(*targetLatencyMs) * time.Millisecond)
+ 
+ 	airplay.SetDebugMode(*debug)
++	airplay.SwapAudioLayout(*swapAudio)
+ 
+ 	if *daemonize {
+ 		runDaemon(daemon.Config{
+@@ -556,6 +567,18 @@ func main() {
+ 		pairFresh()
+ 	}
+ 	log.Println("pairing complete")
++	if *pairOnly {
++		return
++	}
++	if *quitOnStdinEOF {
++		go func() {
++			_, _ = io.Copy(io.Discard, os.Stdin)
++			select {
++			case sigCh <- syscall.SIGTERM:
++			default:
++			}
++		}()
++	}
+ 
+ 	// FairPlay setup — establishes fp-setup state and ekey/eiv used for the
+ 	// final encrypted mirror stream. Pair-verify and FairPlay are both needed
+@@ -597,6 +620,9 @@ func main() {
+ 		X11WindowID:   xid,
+ 		X11WindowName: *x11WindowName,
+ 		ShowCursor:    !*noCursor,
++
++		Display:           *display,
++		CompatibleCapture: *compatible,
+ 	}
+ 	if *testMode {
+ 		if *noAudio {
+@@ -849,6 +875,11 @@ func credentialOrPrompt(value string, client *airplay.AirPlayClient, expectPIN b
+ 	displayErr := client.StartPINDisplay()
+ 	if displayErr != nil {
+ 		log.Printf("warning: failed to trigger PIN display: %v", displayErr)
++		// No code will ever appear, so asking for one would be a dead end.
++		var status *airplay.HTTPStatusError
++		if errors.As(displayErr, &status) && status.StatusCode == 403 {
++			log.Fatal("receiver does not allow new devices (AirPlay access setting)")
++		}
+ 	}
+ 	credential := readCredential(reader, pairingCredentialPrompt(expectPIN, displayErr))
+ 	if credential == "" {
+diff --git a/cmd/doubletake/scan.go b/cmd/doubletake/scan.go
+new file mode 100644
+index 0000000..34749bf
+--- /dev/null
++++ b/cmd/doubletake/scan.go
+@@ -0,0 +1,84 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"doubletake/internal/airplay"
++)
++
++// runScan prints one JSON line for each receiver that can show a screen, for
++// graphical front ends. Every few seconds a new browse starts, so receivers
++// that wake up later and changed addresses are noticed too.
++func runScan(quitOnEOF bool) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	if quitOnEOF {
++		go func() {
++			_, _ = io.Copy(io.Discard, os.Stdin)
++			cancel()
++		}()
++	}
++	var mutex sync.Mutex
++	// Audio-only speakers seen by the full scan stay out of the simple one.
++	audioOnly := map[string]bool{}
++	seen := map[string]string{}
++	report := func(name, model, ip string, port int, id string) {
++		line, _ := json.Marshal(map[string]any{"name": name, "model": model, "ip": ip, "port": port, "id": id})
++		mutex.Lock()
++		defer mutex.Unlock()
++		if key := strings.ToUpper(id); !audioOnly[key] && seen[key] != string(line) {
++			seen[key] = string(line)
++			fmt.Println(string(line))
++		}
++	}
++	go func() {
++		for ctx.Err() == nil {
++			err := simpleScan(ctx, func(r simpleReceiver) {
++				if strings.HasPrefix(r.model, "AudioAccessory") {
++					return
++				}
++				report(r.name, r.model, r.ip, r.port, r.id)
++			})
++			if err != nil {
++				log.Printf("simple scan: %v", err)
++			}
++			select {
++			case <-ctx.Done():
++			case <-time.After(3 * time.Second):
++			}
++		}
++	}()
++	for ctx.Err() == nil {
++		round, done := context.WithTimeout(ctx, 6*time.Second)
++		err := airplay.BrowseAirPlayDevices(round, func(d airplay.AirPlayDevice) {
++			if d.UsesAudioOnly() {
++				mutex.Lock()
++				audioOnly[strings.ToUpper(d.DeviceID)] = true
++				mutex.Unlock()
++				return
++			}
++			// The simple scan reports the IPv4 address; prefer that one.
++			if ip := net.ParseIP(d.IP); ip != nil && ip.To4() != nil {
++				report(d.Name, d.Model, d.IP, d.Port, d.DeviceID)
++			}
++		})
++		early := round.Err() == nil
++		done()
++		if early && ctx.Err() == nil {
++			log.Printf("scan: %v", err)
++			select {
++			case <-ctx.Done():
++			case <-time.After(3 * time.Second):
++			}
++		}
++	}
++}
+diff --git a/cmd/doubletake/scan_simple.go b/cmd/doubletake/scan_simple.go
+new file mode 100644
+index 0000000..28b6df6
+--- /dev/null
++++ b/cmd/doubletake/scan_simple.go
+@@ -0,0 +1,131 @@
++package main
++
++import (
++	"context"
++	"net"
++	"strings"
++	"time"
++
++	"github.com/miekg/dns"
++	"golang.org/x/net/ipv4"
++)
++
++type simpleReceiver struct {
++	name, model, ip, id string
++	port                int
++}
++
++// simpleScan is a second way to find receivers: one mDNS question over the
++// system's default network, for PCs whose adapter list confuses the first.
++func simpleScan(ctx context.Context, found func(simpleReceiver)) error {
++	group := &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
++	conn, err := net.ListenMulticastUDP("udp4", nil, group)
++	if err != nil {
++		// Port taken: ask from any port; receivers then answer directly.
++		if conn, err = net.ListenUDP("udp4", nil); err != nil {
++			return err
++		}
++	}
++	defer conn.Close()
++	_ = ipv4.NewPacketConn(conn).SetMulticastLoopback(true) // also find receivers on this PC
++	question := new(dns.Msg)
++	question.SetQuestion("_airplay._tcp.local.", dns.TypePTR)
++	question.Id, question.RecursionDesired = 0, false
++	query, err := question.Pack()
++	if err != nil {
++		return err
++	}
++	buffer := make([]byte, 65536)
++	var asked time.Time
++	for ctx.Err() == nil {
++		if time.Since(asked) > 2*time.Second {
++			if _, err := conn.WriteTo(query, group); err != nil {
++				return err
++			}
++			asked = time.Now()
++		}
++		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
++		n, from, err := conn.ReadFromUDP(buffer)
++		if err != nil {
++			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
++				continue
++			}
++			return err
++		}
++		reply := new(dns.Msg)
++		if reply.Unpack(buffer[:n]) == nil && reply.Response {
++			for _, receiver := range receiversIn(reply, from.IP) {
++				found(receiver)
++			}
++		}
++	}
++	return nil
++}
++
++func receiversIn(reply *dns.Msg, from net.IP) []simpleReceiver {
++	const suffix = "._airplay._tcp.local."
++	records := append(append([]dns.RR{}, reply.Answer...), reply.Extra...)
++	byName := map[string]*simpleReceiver{}
++	at := func(name string) *simpleReceiver {
++		if len(name) <= len(suffix) || !strings.EqualFold(name[len(name)-len(suffix):], suffix) {
++			return nil
++		}
++		key := strings.ToLower(name)
++		if byName[key] == nil {
++			byName[key] = &simpleReceiver{name: unescapeDNS(name[:len(name)-len(suffix)])}
++		}
++		return byName[key]
++	}
++	addresses, hosts := map[string]string{}, map[*simpleReceiver]string{}
++	for _, record := range records {
++		switch r := record.(type) {
++		case *dns.SRV:
++			if x := at(r.Hdr.Name); x != nil {
++				x.port = int(r.Port)
++				hosts[x] = strings.ToLower(r.Target)
++			}
++		case *dns.TXT:
++			if x := at(r.Hdr.Name); x != nil {
++				for _, entry := range r.Txt {
++					key, value, _ := strings.Cut(entry, "=")
++					switch strings.ToLower(key) {
++					case "deviceid":
++						x.id = value
++					case "model":
++						x.model = value
++					}
++				}
++			}
++		case *dns.A:
++			addresses[strings.ToLower(r.Hdr.Name)] = r.A.String()
++		}
++	}
++	var result []simpleReceiver
++	for _, x := range byName {
++		if x.port == 0 || x.id == "" {
++			continue
++		}
++		if x.ip = addresses[hosts[x]]; x.ip == "" {
++			x.ip = from.String()
++		}
++		result = append(result, *x)
++	}
++	return result
++}
++
++// unescapeDNS turns the library's \032 and \. notation back into text.
++func unescapeDNS(s string) string {
++	var out []byte
++	for i := 0; i < len(s); i++ {
++		if s[i] == '\\' && i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '2' && s[i+2] >= '0' && s[i+2] <= '9' && s[i+3] >= '0' && s[i+3] <= '9' {
++			out = append(out, byte(int(s[i+1]-'0')*100+int(s[i+2]-'0')*10+int(s[i+3]-'0')))
++			i += 3
++		} else if s[i] == '\\' && i+1 < len(s) {
++			i++
++			out = append(out, s[i])
++		} else {
++			out = append(out, s[i])
++		}
++	}
++	return string(out)
++}
+diff --git a/internal/airplay/audio.go b/internal/airplay/audio.go
+index f12d7a8..583d442 100644
+--- a/internal/airplay/audio.go
++++ b/internal/airplay/audio.go
+@@ -1682,6 +1682,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
+ 	lateInInterval := 0
+ 	minRedundantFrames := audioRedundancyCount
+ 	maxRedundantFrames := 0
++	healthFrames, healthLate, healthLead := 0, 0, time.Duration(0)
+ 
+ 	for {
+ 		select {
+@@ -1831,6 +1832,18 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
+ 		now := mediaNow()
+ 		sourceAge := now.Sub(framePTS)
+ 		playoutLead := audioLatencyDuration(latencySamples) - sourceAge
++		// TV Screen: half a minute of sound health, readable without debug output.
++		if healthFrames == 0 || playoutLead < healthLead {
++			healthLead = playoutLead
++		}
++		if playoutLead <= 0 {
++			healthLate++
++		}
++		healthFrames++
++		if uint64(healthFrames)*uint64(spf) >= 30*audioSampleRate {
++			log.Printf("[SOUND] sent %d pieces, smallest reserve %v of %v, too late %d", healthFrames, healthLead.Round(time.Millisecond), audioLatencyDuration(latencySamples).Round(time.Millisecond), healthLate)
++			healthFrames, healthLate = 0, 0
++		}
+ 		if frameSendGaps == 0 || playoutLead < minPlayoutLead {
+ 			minPlayoutLead = playoutLead
+ 		}
+diff --git a/internal/airplay/audio_nogst_windows.go b/internal/airplay/audio_nogst_windows.go
+index 4634949..046c0b6 100644
+--- a/internal/airplay/audio_nogst_windows.go
++++ b/internal/airplay/audio_nogst_windows.go
+@@ -17,6 +17,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"io"
++	"log"
+ 	"runtime"
+ 	"time"
+ 	"unsafe"
+@@ -28,7 +29,7 @@ func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
+ 	ctx, cancel := context.WithCancel(lifetime)
+ 	started := make(chan error, 1)
+ 	ended := make(chan struct{})
+-	blocks := make(chan nativePCMBlock, 24)
++	blocks := make(chan nativePCMBlock, 200) // two seconds; a full queue means the network has stopped
+ 	var failure error
+ 	go func() {
+ 		defer close(ended)
+@@ -52,6 +53,7 @@ func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
+ 		started <- nil
+ 
+ 		var nextPTS time.Time
++		steady, reported := &steadyPCM{}, time.Now()
+ 		lastPacket := time.Now()
+ 		for ctx.Err() == nil {
+ 			var data unsafe.Pointer
+@@ -93,6 +95,14 @@ func openWindowsMonitor(lifetime context.Context) (nativePCMInput, error) {
+ 				block = nativePCMBlock{samples: make([]byte, audioSampleRate/100*audioBytesPerSampleFrame), pts: pts}
+ 			}
+ 			nextPTS = block.pts.Add(audioSamplesDuration(uint64(len(block.samples) / audioBytesPerSampleFrame)))
++			block, ready := steady.push(block)
++			if now.Sub(reported) >= 30*time.Second {
++				reported = now
++				log.Printf("[SOUND] sound card runs %+.0f ppm off, gaps filled %d, waiting %d", steady.integral*1e6, steady.gaps, len(blocks))
++			}
++			if !ready {
++				continue
++			}
+ 			select {
+ 			case blocks <- block:
+ 			default:
+diff --git a/internal/airplay/capture.go b/internal/airplay/capture.go
+index b7bfcc8..3d988b9 100644
+--- a/internal/airplay/capture.go
++++ b/internal/airplay/capture.go
+@@ -37,6 +37,9 @@ type CaptureConfig struct {
+ 	MaxWidth  int
+ 	MaxHeight int
+ 
++	Display           string // Windows display to capture, e.g. \\.\DISPLAY2; empty selects the primary one
++	CompatibleCapture bool   // Windows: use GDI capture instead of desktop duplication
++
+ 	X11WindowID   uint64
+ 	X11WindowName string
+ 
+@@ -2442,9 +2445,8 @@ func captureBitrateKbps(cfg CaptureConfig) int {
+ 		// bitrate. Keep 1080p as the automatic upper budget; -bitrate remains the
+ 		// explicit way to allocate more for a genuinely high-resolution source.
+ 		if canvasWidth, canvasHeight := cfg.MaxWidth&^1, cfg.MaxHeight&^1; canvasWidth > 0 && canvasHeight > 0 {
+-			if normalizeVideoCodec(cfg.VideoCodec) == VideoCodecHEVC || canvasWidth*canvasHeight < width*height {
+-				width, height = canvasWidth, canvasHeight
+-			}
++			// TV Screen always names the size, so larger H.264 pictures get their share too.
++			width, height = canvasWidth, canvasHeight
+ 		}
+ 	}
+ 
+@@ -2458,14 +2460,17 @@ func recommendedBitrateKbps(width, height, fps int) int {
+ 		return defaultVideoBitrateKbps
+ 	}
+ 
+-	bitrate := (width*height*fps + 7500) / 15000
++	bitrate := (width*height*fps + 3000) / 6000 // TV Screen: films need more than slides
+ 	if bitrate < minVideoBitrateKbps {
+ 		return minVideoBitrateKbps
+ 	}
+-	if bitrate > maxVideoBitrateKbps {
+-		return maxVideoBitrateKbps
++	most := maxVideoBitrateKbps
++	if pixels := width * height; pixels > 5_000_000 {
++		most = 36000 // TV Screen: 4K
++	} else if pixels > 2_800_000 {
++		most = 20000
+ 	}
+-	return bitrate
++	return min(bitrate, most)
+ }
+ 
+ func keyframeIntervalFrames(fps int) int {
+diff --git a/internal/airplay/capture_nogst_windows.c b/internal/airplay/capture_nogst_windows.c
+index eef8468..a216908 100644
+--- a/internal/airplay/capture_nogst_windows.c
++++ b/internal/airplay/capture_nogst_windows.c
+@@ -1,319 +1,734 @@
+ //go:build cgo && no_gstreamer
+ 
++// Windows desktop capture for doubletake, modified for TV Screen (Dec 2026):
++//  - captures one chosen display (\\.\DISPLAYn), not only the primary one
++//  - DXGI desktop duplication, with GDI as the fallback
++//  - x264 instead of the Media Foundation software encoder
++//  - BT.709 studio-range conversion, signalled in the stream
++
+ #define COBJMACROS
+ #include <windows.h>
+ #include <initguid.h>
+-#include <mfapi.h>
+-#include <mferror.h>
+-#include <mfidl.h>
+-#include <mftransform.h>
+-#include <icodecapi.h>
+-#include <codecapi.h>
+-#include <oleauto.h>
++#include <d3d11.h>
++#include <dxgi1_2.h>
++#include <avrt.h>
++#include <mmsystem.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+-
+-// CLSID_CMSH264EncoderMFT from wmcodecdsp.h. That header pulls in legacy
+-// DirectShow declarations that clash with icodecapi.h in newer MinGW headers.
+-static const GUID dt_CMSH264EncoderMFT = {0x6ca50344, 0x051a, 0x4ded, {0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35}};
+-
+-static const GUID dt_AVEncCommonMeanBitRate = {STATIC_CODECAPI_AVEncCommonMeanBitRate};
+-static const GUID dt_AVEncVideoForceKeyFrame = {STATIC_CODECAPI_AVEncVideoForceKeyFrame};
+-static const GUID dt_AVLowLatencyMode = {STATIC_CODECAPI_AVLowLatencyMode};
+-static const GUID dt_AVEncCommonRateControlMode = {STATIC_CODECAPI_AVEncCommonRateControlMode};
+-static const GUID dt_AVEncMPVGOPSize = {STATIC_CODECAPI_AVEncMPVGOPSize};
+-static const GUID dt_AVEncMPVDefaultBPictureCount = {STATIC_CODECAPI_AVEncMPVDefaultBPictureCount};
++#include <string.h>
++#include <math.h>
++#include <x264.h>
+ 
+ typedef struct DTWinVideo {
+-    IMFTransform *encoder;
+-    ICodecAPI *controls;
+-    BOOL mf_started;
+-    BOOL test;
+-    BOOL cursor;
++    x264_t *encoder;
++    x264_param_t param;
++    x264_picture_t picture;
++    BOOL picture_ready, test, cursor, force_key;
+     int width, height, fps;
++    WCHAR display[32];
++    RECT area;                 // of the captured display, in desktop pixels
++    ULONGLONG area_checked;
+     HDC screen, target;
+     HBITMAP bitmap;
+     HGDIOBJ previous;
+-    BYTE *rgb;
++    BYTE *rgb;                 // width x height BGRA canvas
+     BYTE *encoded;
+     size_t capacity;
+-    BYTE *configuration;
+-    UINT32 configuration_size;
++    uint32_t encoded_size;
++    int64_t encoded_pts;
++    int *map_x;
++    int map_from, map_to;
++    // desktop duplication
++    BOOL allow_dxgi, have_frame, said_dxgi, said_gdi;
++    ID3D11Device *device;
++    ID3D11DeviceContext *context;
++    IDXGIOutputDuplication *duplication;
++    ID3D11Texture2D *staging;
++    UINT staging_w, staging_h;
++    DXGI_FORMAT staging_format;
++    ULONGLONG retry_at, opened_at;
++    // pacing and measurements
++    HANDLE timer, task;
++    LONGLONG frequency, due, window_at;
++    BOOL acquired;
++    int window_sent, window_new, base_bits, effort, slow, cores, most;
++    double window_busy, window_grab, rate_scale;
++    int64_t window_bytes;
+ } DTWinVideo;
+ 
+-static HRESULT dt_win_set(DTWinVideo *video, const GUID *key, UINT32 value) {
+-    if (!video->controls) return E_NOINTERFACE;
+-    VARIANT setting = {0};
+-    V_VT(&setting) = VT_UI4;
+-    V_UI4(&setting) = value;
+-    return ICodecAPI_SetValue(video->controls, key, &setting);
++static LONGLONG dt_now(void) {
++    LARGE_INTEGER t;
++    QueryPerformanceCounter(&t);
++    return t.QuadPart;
+ }
+ 
+-int32_t dt_win_bitrate(DTWinVideo *video, int bits) {
+-    return dt_win_set(video, &dt_AVEncCommonMeanBitRate, (UINT32)bits);
++// Windows 11 slows down programs without a visible window and ignores their timer
++// wishes. Opt out, so that pictures leave on time.
++static void dt_keep_fast(void) {
++    typedef struct { ULONG version, control, state; } Throttle;
++    typedef BOOL (WINAPI *SetInfo)(HANDLE, int, void *, DWORD);
++    SetInfo set = (SetInfo)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
++    Throttle both = {1, 0x1 | 0x4, 0}, speed = {1, 0x1, 0};
++    if (set && !set(GetCurrentProcess(), 4, &both, sizeof(both))) set(GetCurrentProcess(), 4, &speed, sizeof(speed));
++    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
++    timeBeginPeriod(1);
+ }
+ 
+-int32_t dt_win_keyframe(DTWinVideo *video) {
+-    return dt_win_set(video, &dt_AVEncVideoForceKeyFrame, 1);
++static void dt_sleep_until(DTWinVideo *v, LONGLONG when) {
++    LONGLONG left = (when - dt_now()) * 10000000 / v->frequency;
++    if (left <= 0) return;
++    LARGE_INTEGER relative;
++    relative.QuadPart = -left;
++    if (v->timer && SetWaitableTimer(v->timer, &relative, 0, NULL, NULL, FALSE)) WaitForSingleObject(v->timer, 1000);
++    else Sleep((DWORD)(left / 10000));
+ }
+ 
+-void dt_win_video_close(DTWinVideo *video) {
+-    if (!video) return;
+-    if (video->previous) SelectObject(video->target, video->previous);
+-    if (video->bitmap) DeleteObject(video->bitmap);
+-    if (video->target) DeleteDC(video->target);
+-    if (video->screen) ReleaseDC(NULL, video->screen);
+-    if (video->controls) ICodecAPI_Release(video->controls);
+-    if (video->encoder) {
+-        IMFTransform_ProcessMessage(video->encoder, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+-        IMFTransform_Release(video->encoder);
++// Runs a job in horizontal bands on several cores and waits for all of them.
++typedef struct DTBands {
++    void (*job)(void *data, int first, int last);
++    void *data;
++    int rows, bands;
++    volatile LONG next;
++} DTBands;
++
++static void dt_band(DTBands *b) {
++    for (;;) {
++        int n = (int)InterlockedIncrement(&b->next) - 1;
++        if (n >= b->bands) return;
++        int first = (int)((int64_t)b->rows * n / b->bands) & ~1;
++        int last = n + 1 == b->bands ? b->rows : (int)((int64_t)b->rows * (n + 1) / b->bands) & ~1;
++        if (last > first) b->job(b->data, first, last);
+     }
+-    if (video->mf_started) MFShutdown();
+-    CoUninitialize();
+-    free(video->encoded);
+-    if (video->configuration) CoTaskMemFree(video->configuration);
+-    free(video);
+ }
+ 
+-static HRESULT dt_win_media_type(DTWinVideo *video, BOOL output, int bitrate) {
+-    IMFMediaType *type = NULL;
+-    HRESULT hr = MFCreateMediaType(&type);
++static void CALLBACK dt_band_work(PTP_CALLBACK_INSTANCE instance, void *data, PTP_WORK work) {
++    (void)instance; (void)work;
++    dt_band(data);
++}
++
++static void dt_share(int cores, int rows, void (*job)(void *, int, int), void *data) {
++    DTBands bands = {job, data, rows, cores, 0};
++    PTP_WORK work = cores > 1 ? CreateThreadpoolWork(dt_band_work, &bands, NULL) : NULL;
++    if (work) for (int i = 1; i < cores; i++) SubmitThreadpoolWork(work);
++    dt_band(&bands);
++    if (work) {
++        WaitForThreadpoolWorkCallbacks(work, FALSE);
++        CloseThreadpoolWork(work);
++    }
++}
++
++static void dt_say(const char *text) {
++    fprintf(stderr, "[SCREEN] %s\n", text);
++    fflush(stderr);
++}
++
++static void dt_dpi_aware(void) {
++    typedef BOOL (WINAPI *SetContext)(HANDLE);
++    HMODULE user = GetModuleHandleW(L"user32.dll");
++    SetContext set = user ? (SetContext)(void *)GetProcAddress(user, "SetProcessDpiAwarenessContext") : NULL;
++    if (!set || !set((HANDLE)(LONG_PTR)-4)) SetProcessDPIAware();
++}
++
++typedef struct { const WCHAR *name; RECT area; BOOL found; } DTFind;
++
++static BOOL CALLBACK dt_find_monitor(HMONITOR monitor, HDC dc, LPRECT rect, LPARAM data) {
++    (void)dc; (void)rect;
++    DTFind *find = (DTFind *)data;
++    MONITORINFOEXW info;
++    memset(&info, 0, sizeof(info));
++    info.cbSize = sizeof(info);
++    if (GetMonitorInfoW(monitor, (MONITORINFO *)&info) && !lstrcmpiW(info.szDevice, find->name)) {
++        find->area = info.rcMonitor;
++        find->found = TRUE;
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL dt_win_area(const WCHAR *display, RECT *area) {
++    if (!display[0]) {
++        SetRect(area, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
++        return area->right > 0 && area->bottom > 0;
++    }
++    DTFind find;
++    memset(&find, 0, sizeof(find));
++    find.name = display;
++    EnumDisplayMonitors(NULL, NULL, dt_find_monitor, (LPARAM)&find);
++    if (!find.found || IsRectEmpty(&find.area)) return FALSE;
++    *area = find.area;
++    return TRUE;
++}
++
++// ------------------------------------------------------------------ desktop duplication
++
++static void dt_dxgi_close(DTWinVideo *v) {
++    if (v->staging) ID3D11Texture2D_Release(v->staging);
++    if (v->duplication) IDXGIOutputDuplication_Release(v->duplication);
++    if (v->context) ID3D11DeviceContext_Release(v->context);
++    if (v->device) ID3D11Device_Release(v->device);
++    v->staging = NULL;
++    v->duplication = NULL;
++    v->context = NULL;
++    v->device = NULL;
++    v->have_frame = FALSE;
++}
++
++static HRESULT dt_dxgi_open(DTWinVideo *v) {
++    IDXGIFactory1 *factory = NULL;
++    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+     if (FAILED(hr)) return hr;
+-    hr = IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+-    if (SUCCEEDED(hr)) hr = IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, output ? &MFVideoFormat_H264 : &MFVideoFormat_NV12);
+-    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)video->width << 32) | (UINT32)video->height);
+-    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(type, &MF_MT_FRAME_RATE, ((UINT64)video->fps << 32) | 1);
+-    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT64(type, &MF_MT_PIXEL_ASPECT_RATIO, (1ULL << 32) | 1);
+-    if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+-    if (output) {
+-        if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(type, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+-        if (SUCCEEDED(hr)) hr = IMFMediaType_SetUINT32(type, &MF_MT_AVG_BITRATE, bitrate);
+-        if (SUCCEEDED(hr)) hr = IMFTransform_SetOutputType(video->encoder, 0, type, 0);
+-    } else if (SUCCEEDED(hr)) {
+-        hr = IMFTransform_SetInputType(video->encoder, 0, type, 0);
++    HRESULT result = DXGI_ERROR_NOT_FOUND;
++    IDXGIAdapter1 *adapter = NULL;
++    for (UINT a = 0; !v->duplication && IDXGIFactory1_EnumAdapters1(factory, a, &adapter) == S_OK; a++) {
++        IDXGIOutput *output = NULL;
++        for (UINT o = 0; !v->duplication && IDXGIAdapter1_EnumOutputs(adapter, o, &output) == S_OK; o++) {
++            DXGI_OUTPUT_DESC desc;
++            BOOL wanted = FALSE;
++            if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) && desc.AttachedToDesktop) {
++                wanted = v->display[0]
++                    ? lstrcmpiW(desc.DeviceName, v->display) == 0
++                    : desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0;
++                // Turned screens arrive unturned from the duplication API; GDI handles them.
++                if (wanted && desc.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
++                    desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
++                    wanted = FALSE;
++                    result = DXGI_ERROR_UNSUPPORTED;
++                }
++            }
++            if (wanted) {
++                IDXGIOutput1 *output1 = NULL;
++                hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0,
++                    D3D11_SDK_VERSION, &v->device, NULL, &v->context);
++                if (SUCCEEDED(hr)) hr = IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput1, (void **)&output1);
++                if (SUCCEEDED(hr)) hr = IDXGIOutput1_DuplicateOutput(output1, (IUnknown *)v->device, &v->duplication);
++                if (output1) IDXGIOutput1_Release(output1);
++                if (FAILED(hr)) {
++                    v->duplication = NULL;
++                    dt_dxgi_close(v);
++                }
++                result = hr;
++            }
++            IDXGIOutput_Release(output);
++            output = NULL;
++        }
++        IDXGIAdapter1_Release(adapter);
++        adapter = NULL;
+     }
+-    IMFMediaType_Release(type);
++    IDXGIFactory1_Release(factory);
++    if (v->device) {
++        // Keep reading the screen on time while a game keeps the graphics card busy.
++        IDXGIDevice *priority = NULL;
++        if (SUCCEEDED(ID3D11Device_QueryInterface(v->device, &IID_IDXGIDevice, (void **)&priority))) {
++            IDXGIDevice_SetGPUThreadPriority(priority, 7);
++            IDXGIDevice_Release(priority);
++        }
++    }
++    return result;
++}
++
++// Copies the newest desktop picture, if there is one, into the staging texture.
++static HRESULT dt_dxgi_update(DTWinVideo *v, UINT wait) {
++    DXGI_OUTDUPL_FRAME_INFO info;
++    IDXGIResource *resource = NULL;
++    // The first picture may take a moment; later ones are taken only if ready.
++    HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(v->duplication, v->have_frame ? wait : 100, &info, &resource);
++    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return S_FALSE;
++    if (FAILED(hr)) return hr;
++    ID3D11Texture2D *texture = NULL;
++    // LastPresentTime 0 means only the mouse moved.
++    if (info.LastPresentTime.QuadPart != 0 || !v->have_frame)
++        hr = IDXGIResource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture);
++    if (SUCCEEDED(hr) && texture) {
++        D3D11_TEXTURE2D_DESC desc;
++        ID3D11Texture2D_GetDesc(texture, &desc);
++        if (!v->staging || desc.Width != v->staging_w || desc.Height != v->staging_h || desc.Format != v->staging_format) {
++            if (v->staging) ID3D11Texture2D_Release(v->staging);
++            v->staging = NULL;
++            v->have_frame = FALSE;
++            v->staging_w = desc.Width;
++            v->staging_h = desc.Height;
++            v->staging_format = desc.Format;
++            desc.MipLevels = 1;
++            desc.ArraySize = 1;
++            desc.SampleDesc.Count = 1;
++            desc.SampleDesc.Quality = 0;
++            desc.Usage = D3D11_USAGE_STAGING;
++            desc.BindFlags = 0;
++            desc.MiscFlags = 0;
++            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++            hr = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
++                ? ID3D11Device_CreateTexture2D(v->device, &desc, NULL, &v->staging)
++                : DXGI_ERROR_UNSUPPORTED;
++        }
++        if (SUCCEEDED(hr)) {
++            ID3D11DeviceContext_CopyResource(v->context, (ID3D11Resource *)v->staging, (ID3D11Resource *)texture);
++            v->have_frame = TRUE;
++        }
++        ID3D11Texture2D_Release(texture);
++    }
++    if (resource) IDXGIResource_Release(resource);
++    IDXGIOutputDuplication_ReleaseFrame(v->duplication);
+     return hr;
+ }
+ 
+-DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
++// Where a sw x sh picture sits inside the canvas, keeping its shape.
++static void dt_fit(const DTWinVideo *v, int sw, int sh, int *x, int *y, int *w, int *h) {
++    *w = v->width;
++    *h = v->height;
++    if ((int64_t)*w * sh > (int64_t)*h * sw) *w = (int)((int64_t)*h * sw / sh);
++    else *h = (int)((int64_t)*w * sh / sw);
++    if (*w < 1) *w = 1;
++    if (*h < 1) *h = 1;
++    *x = (v->width - *w) / 2;
++    *y = (v->height - *h) / 2;
++}
++
++// Draws a BGRA picture into the canvas: plain copy, exact half, or bilinear.
++typedef struct { DTWinVideo *v; const BYTE *source; size_t pitch; int sw, sh, x, y, w, h; } DTScale;
++
++static void dt_scale_rows(void *data, int first, int last) {
++    DTScale *t = data;
++    const DTWinVideo *v = t->v;
++    const BYTE *source = t->source;
++    size_t pitch = t->pitch;
++    int sw = t->sw, sh = t->sh, w = t->w, h = t->h;
++    for (int row = first; row < last; row++) {
++        BYTE *out = v->rgb + ((size_t)(t->y + row) * v->width + t->x) * 4;
++        if (w == sw && h == sh) {
++            memcpy(out, source + row * pitch, (size_t)w * 4);
++        } else if (w * 2 == sw && h * 2 == sh) {
++            const BYTE *a = source + (size_t)row * 2 * pitch, *b = a + pitch;
++            for (int i = 0; i < w; i++)
++                for (int c = 0; c < 4; c++)
++                    out[i * 4 + c] = (BYTE)((a[i * 8 + c] + a[i * 8 + 4 + c] + b[i * 8 + c] + b[i * 8 + 4 + c] + 2) >> 2);
++        } else {
++            int64_t at = ((2 * (int64_t)row + 1) * sh * 128) / h - 128;
++            at = max(0, min(at, (int64_t)(sh - 1) * 256));
++            int top = (int)(at >> 8), fy = (int)(at & 255);
++            const BYTE *a = source + (size_t)top * pitch, *b = top + 1 < sh ? a + pitch : a;
++            for (int i = 0; i < w; i++) {
++                int left = v->map_x[i] >> 8, fx = v->map_x[i] & 255;
++                int right = left + 1 < sw ? left + 1 : left;
++                for (int c = 0; c < 4; c++) {
++                    int p = a[left * 4 + c] * (256 - fx) + a[right * 4 + c] * fx;
++                    int q = b[left * 4 + c] * (256 - fx) + b[right * 4 + c] * fx;
++                    out[i * 4 + c] = (BYTE)((p * (256 - fy) + q * fy + 32768) >> 16);
++                }
++            }
++        }
++    }
++}
++
++static void dt_scale(DTWinVideo *v, const BYTE *source, size_t pitch, int sw, int sh) {
++    DTScale t = {v, source, pitch, sw, sh, 0, 0, 0, 0};
++    dt_fit(v, sw, sh, &t.x, &t.y, &t.w, &t.h);
++    if (t.x || t.y) memset(v->rgb, 0, (size_t)v->width * v->height * 4);
++    if (v->map_from != sw || v->map_to != t.w) {
++        for (int i = 0; i < t.w; i++) {
++            int64_t at = ((2 * (int64_t)i + 1) * sw * 128) / t.w - 128;
++            v->map_x[i] = (int)max(0, min(at, (int64_t)(sw - 1) * 256));
++        }
++        v->map_from = sw;
++        v->map_to = t.w;
++    }
++    dt_share(v->cores, t.h, dt_scale_rows, &t);
++}
++
++static BOOL dt_dxgi_frame(DTWinVideo *v) {
++    ULONGLONG now = GetTickCount64();
++    if (!v->allow_dxgi) return FALSE;
++    if (!v->duplication) {
++        if (now < v->retry_at) return FALSE;
++        HRESULT hr = dt_dxgi_open(v);
++        if (FAILED(hr)) {
++            char text[96];
++            snprintf(text, sizeof(text), "fast capture unavailable (0x%08lx)", (unsigned long)hr);
++            if (!v->retry_at) dt_say(text);
++            v->retry_at = now + 2000;
++            return FALSE;
++        }
++        v->opened_at = now;
++    }
++    HRESULT hr = v->acquired ? S_OK : dt_dxgi_update(v, 0);
++    v->acquired = FALSE;
++    if (FAILED(hr)) {
++        // Normal when the resolution changes or Windows shows a permission prompt.
++        dt_dxgi_close(v);
++        v->retry_at = now + (hr == DXGI_ERROR_ACCESS_LOST ? 200 : 2000);
++        return FALSE;
++    }
++    if (!v->have_frame) return FALSE;
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    hr = ID3D11DeviceContext_Map(v->context, (ID3D11Resource *)v->staging, 0, D3D11_MAP_READ, 0, &mapped);
++    if (FAILED(hr)) {
++        dt_dxgi_close(v);
++        v->retry_at = now + 2000;
++        return FALSE;
++    }
++    GdiFlush();
++    dt_scale(v, mapped.pData, mapped.RowPitch, (int)v->staging_w, (int)v->staging_h);
++    ID3D11DeviceContext_Unmap(v->context, (ID3D11Resource *)v->staging, 0);
++    if (!v->said_dxgi) {
++        dt_say("using fast capture");
++        v->said_dxgi = TRUE;
++    }
++    return TRUE;
++}
++
++// ------------------------------------------------------------------ GDI and the pointer
++
++static BOOL dt_gdi_frame(DTWinVideo *v) {
++    int sw = v->area.right - v->area.left, sh = v->area.bottom - v->area.top, x, y, w, h;
++    dt_fit(v, sw, sh, &x, &y, &w, &h);
++    if (x || y) PatBlt(v->target, 0, 0, v->width, v->height, BLACKNESS);
++    BOOL ok = w == sw && h == sh
++        ? BitBlt(v->target, x, y, w, h, v->screen, v->area.left, v->area.top, SRCCOPY)
++        : StretchBlt(v->target, x, y, w, h, v->screen, v->area.left, v->area.top, sw, sh, SRCCOPY);
++    if (ok && !v->said_gdi) {
++        dt_say("using compatible capture");
++        v->said_gdi = TRUE;
++    }
++    return ok;
++}
++
++static void dt_pointer(DTWinVideo *v) {
++    CURSORINFO cursor;
++    memset(&cursor, 0, sizeof(cursor));
++    cursor.cbSize = sizeof(cursor);
++    if (!v->cursor || !GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) || !PtInRect(&v->area, cursor.ptScreenPos))
++        return;
++    int sw = v->area.right - v->area.left, sh = v->area.bottom - v->area.top, x, y, w, h;
++    dt_fit(v, sw, sh, &x, &y, &w, &h);
++    ICONINFO icon;
++    if (!GetIconInfo(cursor.hCursor, &icon)) return;
++    DrawIconEx(v->target, x + (cursor.ptScreenPos.x - v->area.left) * w / sw - (int)icon.xHotspot,
++        y + (cursor.ptScreenPos.y - v->area.top) * h / sh - (int)icon.yHotspot, cursor.hCursor, 0, 0, 0, NULL, DI_NORMAL);
++    if (icon.hbmMask) DeleteObject(icon.hbmMask);
++    if (icon.hbmColor) DeleteObject(icon.hbmColor);
++}
++
++static BOOL dt_win_screen(DTWinVideo *v) {
++    ULONGLONG now = GetTickCount64();
++    if (!v->area_checked || now - v->area_checked > 500) {
++        RECT area;
++        if (dt_win_area(v->display, &area)) v->area = area;
++        else if (!v->area_checked) return FALSE;
++        v->area_checked = now;
++    }
++    if (!dt_dxgi_frame(v)) {
++        // Right after a change the old picture is better than a flash; GDI covers the rest.
++        dt_gdi_frame(v);
++    }
++    dt_pointer(v);
++    GdiFlush();
++    return TRUE;
++}
++
++// ------------------------------------------------------------------ encoding
++
++// Desktop picture to studio-range BT.709 NV12.
++static void dt_win_nv12(const BYTE *restrict rgb, int w, int h, BYTE *restrict luma, int ystride, BYTE *restrict chroma, int cstride) {
++    for (int y = 0; y < h; y++) {
++        const BYTE *restrict in = rgb + (size_t)y * w * 4;
++        BYTE *restrict out = luma + (size_t)y * ystride;
++        for (int x = 0; x < w; x++)
++            out[x] = (BYTE)(16 + ((unsigned)(47 * in[x * 4 + 2] + 157 * in[x * 4 + 1] + 16 * in[x * 4] + 128) >> 8));
++    }
++    for (int y = 0; y < h / 2; y++) {
++        const BYTE *restrict a = rgb + (size_t)y * 2 * w * 4;
++        const BYTE *restrict b = a + (size_t)w * 4;
++        BYTE *restrict out = chroma + (size_t)y * cstride;
++        for (int x = 0; x < w / 2; x++) {
++            int blue = a[x * 8] + a[x * 8 + 4] + b[x * 8] + b[x * 8 + 4];
++            int green = a[x * 8 + 1] + a[x * 8 + 5] + b[x * 8 + 1] + b[x * 8 + 5];
++            int red = a[x * 8 + 2] + a[x * 8 + 6] + b[x * 8 + 2] + b[x * 8 + 6];
++            out[x * 2] = (BYTE)(128 + ((-26 * red - 86 * green + 112 * blue + 512) >> 10));
++            out[x * 2 + 1] = (BYTE)(128 + ((112 * red - 102 * green - 10 * blue + 512) >> 10));
++        }
++    }
++}
++
++// Waits for the moment to send the next picture. Follows the monitor: a new picture is
++// taken as soon as it is there, never faster than fps on average. A still screen is
++// repeated 20 times a second. Returns 1 for a new picture, 0 for a repeat.
++int dt_win_video_wait(DTWinVideo *v, int fps) {
++    if (v->most && fps > v->most) fps = v->most;
++    LONGLONG period = v->frequency / fps, early = min(period / 4, v->frequency / 250);
++    LONGLONG now = dt_now();
++    if (!v->due) v->due = now;
++    if (v->due < now - period) v->due = now;
++    int fresh = 1;
++    if (v->test || !v->duplication || !v->have_frame) {
++        dt_sleep_until(v, v->due);
++    } else {
++        dt_sleep_until(v, v->due - early);
++        LONGLONG last = max(v->due + period, v->due + v->frequency / 30);
++        for (;;) {
++            now = dt_now();
++            LONGLONG left = (last - now) * 1000 / v->frequency;
++            HRESULT hr = dt_dxgi_update(v, left > 0 ? (UINT)left : 0);
++            if (hr == S_OK) {
++                v->acquired = TRUE;
++                break;
++            }
++            if (FAILED(hr)) {
++                dt_dxgi_close(v);
++                v->retry_at = GetTickCount64() + (hr == DXGI_ERROR_ACCESS_LOST ? 200 : 2000);
++                break;
++            }
++            if (left <= 0) {
++                v->acquired = TRUE; // nothing new: send the same picture again
++                fresh = 0;
++                break;
++            }
++        }
++    }
++    now = dt_now();
++    v->due = (now > v->due ? now : v->due) + period;
++    v->window_new += fresh;
++    return fresh;
++}
++
++typedef struct { const BYTE *rgb; int w; BYTE *luma, *chroma; int ystride, cstride; } DTConvert;
++
++static void dt_convert_rows(void *data, int first, int last) {
++    DTConvert *t = data; // first and last are even, so chroma rows never straddle two bands
++    dt_win_nv12(t->rgb + (size_t)first * t->w * 4, t->w, last - first,
++        t->luma + (size_t)first * t->ystride, t->ystride, t->chroma + (size_t)(first / 2) * t->cstride, t->cstride);
++}
++
++static void dt_rate(x264_param_t *param, int bits) {
++    int kbps = max(100, bits / 1000);
++    param->rc.i_rc_method = X264_RC_ABR;
++    param->rc.i_bitrate = kbps;
++    param->rc.i_vbv_max_bitrate = kbps;
++    param->rc.i_vbv_buffer_size = max(100, kbps / 3);
++}
++
++int32_t dt_win_bitrate(DTWinVideo *v, int bits) {
++    v->base_bits = bits;
++    dt_rate(&v->param, (int)(bits * v->rate_scale));
++    return x264_encoder_reconfig(v->encoder, &v->param) < 0 ? E_FAIL : S_OK;
++}
++
++// Once a second: report the true speed and adapt to it.
++static void dt_measure(DTWinVideo *v, LONGLONG started) {
++    LONGLONG now = dt_now();
++    v->window_sent++;
++    v->window_busy += (double)(now - started) / v->frequency;
++    v->window_bytes += v->encoded_size;
++    if (!v->window_at) v->window_at = started;
++    double seconds = (double)(now - v->window_at) / v->frequency;
++    if (seconds < 1.0) return;
++    double sent = v->window_sent / seconds, busy = v->window_busy / v->window_sent;
++    fprintf(stderr, "[SPEED] fps=%.1f new=%.1f ms=%.1f mbit=%.1f grab=%.1f\n", sent, v->window_new / seconds,
++        busy * 1000, v->window_bytes * 8 / seconds / 1e6, v->window_grab / v->window_sent * 1000);
++    fflush(stderr);
++    // The encoder shares its bits out for full speed. A 24 fps film has fewer pictures,
++    // so each may be larger at the same network load.
++    // A still screen gets no extra: repeats need next to nothing.
++    double scale = v->window_new / seconds < 12 ? 1.0 : max(1.0, min(2.5, v->fps / max(sent, 1.0)));
++    BOOL change = fabs(scale - v->rate_scale) > 0.15 * v->rate_scale;
++    if (change) v->rate_scale = scale;
++    // Work against time: near 1, this PC can do no more. Four seconds in a row count;
++    // starting up is always slow.
++    double load = v->window_busy / seconds;
++    v->slow = load > (v->effort ? 0.85 : 0.75) && v->window_sent > 1 ? v->slow + 1 : 0;
++    if (v->effort < 2 && v->slow >= 4) {
++        v->slow = 0;
++        if (++v->effort == 1) {
++            v->param.analyse.i_subpel_refine = 0;
++            v->param.analyse.i_me_method = X264_ME_DIA;
++            v->param.analyse.inter = 0;
++            change = TRUE;
++            dt_say("using light encoding");
++        } else {
++            v->most = 30; // an even 30 looks better than an uneven 45
++            dt_say("keeping to 30 pictures a second");
++        }
++    }
++    if (change) dt_win_bitrate(v, v->base_bits);
++    v->window_at = now;
++    v->window_sent = v->window_new = 0;
++    v->window_busy = 0;
++    v->window_grab = 0;
++    v->window_bytes = 0;
++}
++
++int32_t dt_win_keyframe(DTWinVideo *v) {
++    v->force_key = TRUE;
++    return S_OK;
++}
++
++void dt_win_video_close(DTWinVideo *v) {
++    if (!v) return;
++    dt_dxgi_close(v);
++    if (v->previous) SelectObject(v->target, v->previous);
++    if (v->bitmap) DeleteObject(v->bitmap);
++    if (v->target) DeleteDC(v->target);
++    if (v->screen) ReleaseDC(NULL, v->screen);
++    if (v->timer) CloseHandle(v->timer);
++    if (v->task) AvRevertMmThreadCharacteristics(v->task);
++    if (v->encoder) x264_encoder_close(v->encoder);
++    if (v->picture_ready) x264_picture_clean(&v->picture);
++    free(v->map_x);
++    free(v->encoded);
++    free(v);
++    CoUninitialize();
++}
++
++DTWinVideo *dt_win_video_open(const char *display, int compatible, int width, int height, int fps, int bitrate,
+         int test, int cursor, int gop, int32_t *status) {
+     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+     if (FAILED(hr)) {
+         *status = hr;
+         return NULL;
+     }
+-    DTWinVideo *video = calloc(1, sizeof(*video));
+-    if (!video) {
++    DTWinVideo *v = calloc(1, sizeof(*v));
++    if (!v) {
+         CoUninitialize();
+         *status = E_OUTOFMEMORY;
+         return NULL;
+     }
+-    video->width = width;
+-    video->height = height;
+-    video->fps = fps;
+-    video->test = test;
+-    video->cursor = cursor;
+-    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+-    if (FAILED(hr)) goto fail;
+-    video->mf_started = TRUE;
+-    hr = CoCreateInstance(&dt_CMSH264EncoderMFT, NULL, CLSCTX_INPROC_SERVER,
+-        &IID_IMFTransform, (void **)&video->encoder);
+-    if (FAILED(hr)) goto fail;
+-    IMFTransform_QueryInterface(video->encoder, &IID_ICodecAPI, (void **)&video->controls);
+-    if (video->controls) {
+-        VARIANT low_latency = {0};
+-        V_VT(&low_latency) = VT_BOOL;
+-        V_BOOL(&low_latency) = VARIANT_TRUE;
+-        ICodecAPI_SetValue(video->controls, &dt_AVLowLatencyMode, &low_latency);
+-        dt_win_set(video, &dt_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+-        dt_win_set(video, &dt_AVEncMPVGOPSize, gop);
+-        dt_win_set(video, &dt_AVEncMPVDefaultBPictureCount, 0);
+-    }
+-    hr = dt_win_media_type(video, TRUE, bitrate);
+-    if (SUCCEEDED(hr)) hr = dt_win_media_type(video, FALSE, bitrate);
+-    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(video->encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+-    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(video->encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+-    if (FAILED(hr)) goto fail;
++    hr = E_FAIL;
++    v->width = width;
++    v->height = height;
++    v->fps = fps;
++    v->test = test;
++    v->cursor = cursor;
++    v->allow_dxgi = !compatible;
++    v->rate_scale = 1;
++    v->base_bits = bitrate;
++    LARGE_INTEGER frequency;
++    QueryPerformanceFrequency(&frequency);
++    v->frequency = frequency.QuadPart;
++    dt_keep_fast();
++    v->timer = CreateWaitableTimerExW(NULL, NULL, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
++    if (!v->timer) v->timer = CreateWaitableTimerW(NULL, FALSE, NULL);
++    DWORD task = 0;
++    v->task = AvSetMmThreadCharacteristicsW(L"Capture", &task);
++    if (display) MultiByteToWideChar(CP_UTF8, 0, display, -1, v->display, 31);
++
++    SYSTEM_INFO system;
++    GetSystemInfo(&system);
++    // Above Full HD there are up to four times the pixels to get through.
++    BOOL large = (int64_t)width * height > 2800000;
++    x264_param_default_preset(&v->param, large ? "superfast" : "veryfast", "zerolatency");
++    v->cores = max(1, min(large ? 8 : 4, (int)system.dwNumberOfProcessors / 2));
++    v->param.i_log_level = X264_LOG_ERROR;
++    v->param.i_threads = max(1, min(large ? 16 : 10, max((int)system.dwNumberOfProcessors / 2, (int)system.dwNumberOfProcessors - 4)));
++    v->param.i_width = width;
++    v->param.i_height = height;
++    v->param.i_csp = X264_CSP_NV12;
++    v->param.i_fps_num = fps;
++    v->param.i_fps_den = 1;
++    v->param.i_keyint_max = gop;
++    v->param.i_scenecut_threshold = 0;
++    v->param.b_repeat_headers = 1;
++    v->param.b_annexb = 1;
++    v->param.b_vfr_input = 0;
++    v->param.vui.b_fullrange = 0;
++    v->param.vui.i_colorprim = 1;
++    v->param.vui.i_transfer = 1;
++    v->param.vui.i_colmatrix = 1;
++    dt_rate(&v->param, bitrate);
++    if (x264_param_apply_profile(&v->param, "main") < 0) goto fail;
++    v->encoder = x264_encoder_open(&v->param);
++    if (!v->encoder) goto fail;
++    x264_encoder_parameters(v->encoder, &v->param);
++    if (x264_picture_alloc(&v->picture, X264_CSP_NV12, width, height) < 0) goto fail;
++    v->picture_ready = TRUE;
+ 
+     if (!test) {
+-        SetProcessDPIAware();
+-        video->screen = GetDC(NULL);
+-        if (!video->screen) {
+-            hr = E_FAIL;
+-            goto fail;
+-        }
+-        video->target = CreateCompatibleDC(video->screen);
+-        BITMAPINFO info = {0};
++        dt_dpi_aware();
++        v->map_x = calloc(width, sizeof(int));
++        v->screen = GetDC(NULL);
++        if (!v->map_x || !v->screen) goto fail;
++        v->target = CreateCompatibleDC(v->screen);
++        BITMAPINFO info;
++        memset(&info, 0, sizeof(info));
+         info.bmiHeader.biSize = sizeof(info.bmiHeader);
+         info.bmiHeader.biWidth = width;
+         info.bmiHeader.biHeight = -height;
+         info.bmiHeader.biPlanes = 1;
+         info.bmiHeader.biBitCount = 32;
+         info.bmiHeader.biCompression = BI_RGB;
+-        video->bitmap = CreateDIBSection(video->screen, &info, DIB_RGB_COLORS, (void **)&video->rgb, NULL, 0);
+-        if (!video->target || !video->bitmap) {
++        v->bitmap = CreateDIBSection(v->screen, &info, DIB_RGB_COLORS, (void **)&v->rgb, NULL, 0);
++        if (!v->target || !v->bitmap) {
+             hr = E_OUTOFMEMORY;
+             goto fail;
+         }
+-        video->previous = SelectObject(video->target, video->bitmap);
+-        SetStretchBltMode(video->target, HALFTONE);
++        v->previous = SelectObject(v->target, v->bitmap);
++        SetStretchBltMode(v->target, HALFTONE);
++        SetBrushOrgEx(v->target, 0, 0, NULL);
+     }
+-    return video;
++    return v;
+ 
+ fail:
+     *status = hr;
+-    dt_win_video_close(video);
++    dt_win_video_close(v);
+     return NULL;
+ }
+ 
+-static BOOL dt_win_screen(DTWinVideo *video) {
+-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+-    if (sw <= 0 || sh <= 0) return FALSE;
+-    int w = video->width, h = video->height;
+-    if (w * sh > h * sw) w = h * sw / sh;
+-    else h = w * sh / sw;
+-    int x = (video->width - w) / 2, y = (video->height - h) / 2;
+-    if (x || y) PatBlt(video->target, 0, 0, video->width, video->height, BLACKNESS);
+-    // CAPTUREBLT can disturb the local pointer on virtual display drivers.
+-    // Copy the desktop normally and draw the cursor only into our own bitmap.
+-    if (!StretchBlt(video->target, x, y, w, h, video->screen, 0, 0, sw, sh, SRCCOPY)) return FALSE;
+-    CURSORINFO cursor = { .cbSize = sizeof(cursor) };
+-    if (video->cursor && GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
+-        cursor.ptScreenPos.x >= 0 && cursor.ptScreenPos.x < sw && cursor.ptScreenPos.y >= 0 && cursor.ptScreenPos.y < sh) {
+-        ICONINFO icon;
+-        if (GetIconInfo(cursor.hCursor, &icon)) {
+-            DrawIconEx(video->target, x + cursor.ptScreenPos.x * w / sw - (int)icon.xHotspot,
+-                y + cursor.ptScreenPos.y * h / sh - (int)icon.yHotspot, cursor.hCursor,
+-                0, 0, 0, NULL, DI_NORMAL);
+-            if (icon.hbmMask) DeleteObject(icon.hbmMask);
+-            if (icon.hbmColor) DeleteObject(icon.hbmColor);
+-        }
++int32_t dt_win_video_input(DTWinVideo *v, int64_t pts, int64_t duration, int number) {
++    (void)duration;
++    LONGLONG started = dt_now();
++    v->encoded_size = 0;
++    if (v->test) {
++        for (int y = 0; y < v->height; y++)
++            for (int x = 0; x < v->width; x++)
++                v->picture.img.plane[0][y * v->picture.img.i_stride[0] + x] = ((x / 32 + y / 32 + number / 2) & 1) ? 188 : 54;
++        memset(v->picture.img.plane[1], 128, (size_t)v->picture.img.i_stride[1] * v->height / 2);
++    } else {
++        if (!dt_win_screen(v)) return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
++        DTConvert t = {v->rgb, v->width, v->picture.img.plane[0], v->picture.img.plane[1],
++            v->picture.img.i_stride[0], v->picture.img.i_stride[1]};
++        dt_share(v->cores, v->height, dt_convert_rows, &t);
++        v->window_grab += (double)(dt_now() - started) / v->frequency;
+     }
+-    GdiFlush();
+-    return TRUE;
+-}
+-
+-// Convert the desktop DIB to studio-range BT.601 NV12.
+-static void dt_win_nv12(DTWinVideo *video, BYTE *nv12) {
+-    int w = video->width, h = video->height;
+-    BYTE *uv = nv12 + w * h;
+-    for (int y = 0; y < h; y += 2) {
+-        for (int x = 0; x < w; x += 2) {
+-            int r = 0, g = 0, b = 0;
+-            for (int row = 0; row < 2; row++) {
+-                for (int col = 0; col < 2; col++) {
+-                    int pixel = (y + row) * w + x + col;
+-                    const BYTE *bgra = video->rgb + 4 * pixel;
+-                    nv12[pixel] = 16 + ((66 * bgra[2] + 129 * bgra[1] + 25 * bgra[0] + 128) >> 8);
+-                    r += bgra[2]; g += bgra[1]; b += bgra[0];
+-                }
+-            }
+-            uv[x + y / 2 * w] = 128 + ((-38 * r - 74 * g + 112 * b + 512) >> 10);
+-            uv[x + y / 2 * w + 1] = 128 + ((112 * r - 94 * g - 18 * b + 512) >> 10);
+-        }
+-    }
+-}
+-
+-int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int number) {
+-    int pixels = video->width * video->height;
+-    DWORD bytes = pixels * 3 / 2;
+-    IMFSample *sample = NULL;
+-    IMFMediaBuffer *buffer = NULL;
+-    BYTE *data = NULL;
+-    HRESULT hr = MFCreateSample(&sample);
+-    if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(bytes, &buffer);
+-    if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(buffer, &data, NULL, NULL);
+-    if (SUCCEEDED(hr)) {
+-        if (video->test) {
+-            for (int y = 0; y < video->height; y++) {
+-                for (int x = 0; x < video->width; x++)
+-                    data[y * video->width + x] = ((x / 32 + y / 32 + number / 2) & 1) ? 188 : 54;
+-            }
+-            memset(data + pixels, 128, pixels / 2);
+-        } else if (dt_win_screen(video)) {
+-            dt_win_nv12(video, data);
+-        } else {
+-            hr = E_FAIL;
+-        }
+-        IMFMediaBuffer_Unlock(buffer);
++    v->picture.i_pts = number;
++    v->picture.i_type = v->force_key ? X264_TYPE_IDR : X264_TYPE_AUTO;
++    v->force_key = FALSE;
++    x264_nal_t *nals = NULL;
++    x264_picture_t out;
++    int count = 0;
++    int bytes = x264_encoder_encode(v->encoder, &nals, &count, &v->picture, &out);
++    if (bytes < 0) return E_FAIL;
++    if (!bytes) return S_OK;
++    if ((size_t)bytes > v->capacity) {
++        BYTE *replacement = realloc(v->encoded, bytes);
++        if (!replacement) return E_OUTOFMEMORY;
++        v->encoded = replacement;
++        v->capacity = bytes;
+     }
+-    if (SUCCEEDED(hr)) hr = IMFMediaBuffer_SetCurrentLength(buffer, bytes);
+-    if (SUCCEEDED(hr)) hr = IMFSample_AddBuffer(sample, buffer);
+-    if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(sample, pts);
+-    if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(sample, duration);
+-    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessInput(video->encoder, 0, sample, 0);
+-    if (buffer) IMFMediaBuffer_Release(buffer);
+-    if (sample) IMFSample_Release(sample);
+-    return hr;
++    // NAL payloads of one picture are contiguous.
++    memcpy(v->encoded, nals[0].p_payload, bytes);
++    v->encoded_size = bytes;
++    v->encoded_pts = pts; // zerolatency: every picture leaves at once
++    dt_measure(v, started);
++    return S_OK;
+ }
+ 
+-int32_t dt_win_video_output(DTWinVideo *video, const void **data, uint32_t *size, int64_t *pts,
++int32_t dt_win_video_output(DTWinVideo *v, const void **data, uint32_t *size, int64_t *pts,
+         const void **config, uint32_t *config_size) {
+-    MFT_OUTPUT_STREAM_INFO info;
+-    HRESULT hr = IMFTransform_GetOutputStreamInfo(video->encoder, 0, &info);
+-    if (FAILED(hr)) return hr;
+-    DWORD status = 0, bytes = 0;
+-    IMFMediaBuffer *buffer = NULL;
+-    IMFSample *original = NULL;
+-    MFT_OUTPUT_DATA_BUFFER output = {0};
+-    if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+-        hr = MFCreateSample(&original);
+-        if (SUCCEEDED(hr)) hr = MFCreateMemoryBuffer(info.cbSize ? info.cbSize : (DWORD)(video->width * video->height * 2), &buffer);
+-        if (SUCCEEDED(hr)) hr = IMFSample_AddBuffer(original, buffer);
+-        if (buffer) IMFMediaBuffer_Release(buffer);
+-        buffer = NULL;
+-        output.pSample = original;
+-    }
+-    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessOutput(video->encoder, 0, 1, &output, &status);
+-    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) hr = S_FALSE;
+-    if (hr == S_OK && output.pSample) {
+-        hr = IMFSample_GetSampleTime(output.pSample, pts);
+-        if (SUCCEEDED(hr)) hr = IMFSample_ConvertToContiguousBuffer(output.pSample, &buffer);
+-        BYTE *sample = NULL;
+-        if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(buffer, &sample, NULL, &bytes);
+-        if (SUCCEEDED(hr)) {
+-            if (bytes > video->capacity) {
+-                BYTE *replacement = realloc(video->encoded, bytes);
+-                if (!replacement) hr = E_OUTOFMEMORY;
+-                else {
+-                    video->encoded = replacement;
+-                    video->capacity = bytes;
+-                }
+-            }
+-            if (SUCCEEDED(hr) && bytes) {
+-                memcpy(video->encoded, sample, bytes);
+-                *data = video->encoded;
+-                *size = bytes;
+-            }
+-            IMFMediaBuffer_Unlock(buffer);
+-        }
+-    }
+-    if (output.pEvents) IMFCollection_Release(output.pEvents);
+-    if (buffer) IMFMediaBuffer_Release(buffer);
+-    if (output.pSample && output.pSample != original) IMFSample_Release(output.pSample);
+-    if (original) IMFSample_Release(original);
+-    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+-        IMFMediaType *type = NULL;
+-        hr = IMFTransform_GetOutputAvailableType(video->encoder, 0, 0, &type);
+-        if (SUCCEEDED(hr)) hr = IMFTransform_SetOutputType(video->encoder, 0, type, 0);
+-        if (type) IMFMediaType_Release(type);
+-        if (SUCCEEDED(hr)) return 2; // retry output using the newly negotiated type
+-    }
+-    if (*size && !video->configuration) {
+-        IMFMediaType *type = NULL;
+-        if (SUCCEEDED(IMFTransform_GetOutputCurrentType(video->encoder, 0, &type))) {
+-            IMFMediaType_GetAllocatedBlob(type, &MF_MT_MPEG_SEQUENCE_HEADER, &video->configuration, &video->configuration_size);
+-            IMFMediaType_Release(type);
+-        }
+-    }
+-    *config = video->configuration;
+-    *config_size = video->configuration_size;
+-    return hr;
++    *config = NULL;
++    *config_size = 0;
++    if (!v->encoded_size) return S_FALSE;
++    *data = v->encoded;
++    *size = v->encoded_size;
++    *pts = v->encoded_pts;
++    v->encoded_size = 0;
++    return S_OK;
+ }
+ 
+-void dt_win_dimensions(int *width, int *height) {
+-    SetProcessDPIAware();
+-    *width = GetSystemMetrics(SM_CXSCREEN);
+-    *height = GetSystemMetrics(SM_CYSCREEN);
++int dt_win_dimensions(const char *display, int *width, int *height) {
++    WCHAR name[32] = {0};
++    RECT area;
++    dt_dpi_aware();
++    if (display) MultiByteToWideChar(CP_UTF8, 0, display, -1, name, 31);
++    if (!dt_win_area(name, &area)) return 0;
++    *width = area.right - area.left;
++    *height = area.bottom - area.top;
++    return 1;
+ }
+diff --git a/internal/airplay/capture_nogst_windows.go b/internal/airplay/capture_nogst_windows.go
+index 916b2ff..ad0ca0a 100644
+--- a/internal/airplay/capture_nogst_windows.go
++++ b/internal/airplay/capture_nogst_windows.go
+@@ -3,13 +3,16 @@
+ package airplay
+ 
+ /*
+-#cgo LDFLAGS: -lmfplat -luser32 -lgdi32
++#cgo CFLAGS: -O3 -mssse3
++#cgo LDFLAGS: -lx264 -ld3d11 -ldxgi -lole32 -luser32 -lgdi32 -lavrt -lwinmm
+ #include <stdint.h>
++#include <stdlib.h>
+ typedef struct DTWinVideo DTWinVideo;
+-void dt_win_dimensions(int *width, int *height);
+-DTWinVideo *dt_win_video_open(int width, int height, int fps, int bitrate,
++int dt_win_dimensions(const char *display, int *width, int *height);
++DTWinVideo *dt_win_video_open(const char *display, int compatible, int width, int height, int fps, int bitrate,
+ 	int test, int cursor, int gop, int32_t *status);
+ void dt_win_video_close(DTWinVideo *video);
++int dt_win_video_wait(DTWinVideo *video, int fps);
+ int32_t dt_win_video_input(DTWinVideo *video, int64_t pts, int64_t duration, int number);
+ int32_t dt_win_video_output(DTWinVideo *video, const void **data, uint32_t *size, int64_t *pts,
+ 	const void **config, uint32_t *config_size);
+@@ -37,7 +40,7 @@ func winBool(v bool) C.int {
+ }
+ 
+ type windowsVideoControl struct {
+-	apply func(*C.DTWinVideo, *int, *time.Ticker) error
++	apply func(*C.DTWinVideo, *int) error
+ 	done  chan error
+ }
+ 
+@@ -63,17 +66,19 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
+ 	if cfg.MaxWidth <= 0 || cfg.MaxHeight <= 0 {
+ 		w, h := C.int(testCaptureWidth), C.int(testCaptureHeight)
+ 		if !test {
+-			C.dt_win_dimensions(&w, &h)
++			name := C.CString(cfg.Display)
++			C.dt_win_dimensions(name, &w, &h)
++			C.free(unsafe.Pointer(name))
+ 		}
+ 		cfg.MaxWidth, cfg.MaxHeight = int(w), int(h)
+ 	}
+ 	cfg.MaxWidth, cfg.MaxHeight = cfg.MaxWidth&^1, cfg.MaxHeight&^1
+ 	if cfg.MaxWidth < 16 || cfg.MaxHeight < 16 || cfg.MaxWidth > 4096 || cfg.MaxHeight > 4096 {
+-		return nil, fmt.Errorf("unsupported Media Foundation dimensions %dx%d", cfg.MaxWidth, cfg.MaxHeight)
++		return nil, fmt.Errorf("unsupported video encoder dimensions %dx%d", cfg.MaxWidth, cfg.MaxHeight)
+ 	}
+ 	bitrate := captureBitrateKbps(cfg)
+ 	if bitrate <= 0 || bitrate > (1<<31-1)/1000 {
+-		return nil, fmt.Errorf("bitrate is outside the Media Foundation range")
++		return nil, fmt.Errorf("bitrate is outside the video encoder range")
+ 	}
+ 	ctx, cancel := context.WithCancel(lifetime)
+ 	source := &windowsVideo{
+@@ -94,7 +99,7 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
+ 		cancel()
+ 		return nil, probe.Err()
+ 	}
+-	enc := encoderResult{name: "Media Foundation H.264", bitrateKbps: bitrate, codec: cfg.VideoCodec}
++	enc := encoderResult{name: "x264 H.264", bitrateKbps: bitrate, codec: cfg.VideoCodec}
+ 	capture := &ScreenCapture{frames: source, runtime: source, cancel: cancel, waitCh: make(chan struct{}), format: captureFormat(cfg, enc)}
+ 	capture.enableAutomaticVideoRateControl(cfg)
+ 	go func() {
+@@ -116,26 +121,27 @@ func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started ch
+ 
+ 	fps := cfg.FPS
+ 	var status C.int32_t
+-	encoder := C.dt_win_video_open(C.int(cfg.MaxWidth), C.int(cfg.MaxHeight), C.int(fps), C.int(bitrate*1000),
+-		winBool(test), winBool(cfg.ShowCursor), C.int(keyframeIntervalFrames(fps)), &status)
++	display := C.CString(cfg.Display)
++	defer C.free(unsafe.Pointer(display))
++	encoder := C.dt_win_video_open(display, winBool(cfg.CompatibleCapture), C.int(cfg.MaxWidth), C.int(cfg.MaxHeight), C.int(fps), C.int(bitrate*1000),
++		winBool(test), winBool(cfg.ShowCursor), C.int(windowsKeyframes(cfg.MaxWidth, cfg.MaxHeight, fps)), &status)
+ 	if encoder == nil {
+-		started <- fmt.Errorf("start Media Foundation H.264 encoder: HRESULT 0x%08x", uint32(status))
++		started <- fmt.Errorf("start screen capture: HRESULT 0x%08x", uint32(status))
+ 		return
+ 	}
+ 	defer C.dt_win_video_close(encoder)
+ 	started <- nil
+ 
+ 	var origin time.Time
+-	tick := time.NewTicker(time.Second / time.Duration(fps))
+-	defer tick.Stop()
+ 	number := 0
+ 	for {
+ 		select {
+ 		case <-s.ctx.Done():
+ 			return
+ 		case request := <-s.control:
+-			request.done <- request.apply(encoder, &fps, tick)
+-		case <-tick.C:
++			request.done <- request.apply(encoder, &fps)
++		default:
++			C.dt_win_video_wait(encoder, C.int(fps)) // follows the monitor, at most fps
+ 			if len(s.frames) == cap(s.frames) {
+ 				continue // skip raw capture while the receiver is backpressured
+ 			}
+@@ -143,7 +149,7 @@ func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started ch
+ 				origin = time.Now()
+ 			}
+ 			duration := time.Second / time.Duration(fps)
+-			if number%keyframeIntervalFrames(fps) == 0 {
++			if number%windowsKeyframes(cfg.MaxWidth, cfg.MaxHeight, fps) == 0 {
+ 				_ = C.dt_win_keyframe(encoder)
+ 			}
+ 			status := C.dt_win_video_input(encoder, C.int64_t(time.Since(origin)/100),
+@@ -153,7 +159,7 @@ func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started ch
+ 				return
+ 			}
+ 			number++
+-			if err := s.drain(encoder, origin, &fps, tick); err != nil {
++			if err := s.drain(encoder, origin, &fps); err != nil {
+ 				s.err = err
+ 				return
+ 			}
+@@ -161,14 +167,14 @@ func (s *windowsVideo) run(cfg CaptureConfig, test bool, bitrate int, started ch
+ 	}
+ }
+ 
+-func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int, tick *time.Ticker) error {
++func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int) error {
+ 	for changes := 0; ; {
+ 		var data, configuration unsafe.Pointer
+ 		var length, configLength C.uint32_t
+ 		var pts C.int64_t
+ 		status := C.dt_win_video_output(encoder, &data, &length, &pts, &configuration, &configLength)
+ 		if status < 0 {
+-			return fmt.Errorf("read Media Foundation H.264: HRESULT 0x%08x", uint32(status))
++			return fmt.Errorf("read video encoder H.264: HRESULT 0x%08x", uint32(status))
+ 		}
+ 		if status == 2 && changes < 2 {
+ 			changes++
+@@ -178,7 +184,7 @@ func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int,
+ 			return nil
+ 		}
+ 		if length == 0 || length > maxVideoAccessUnitBytes || configLength > maxVideoAccessUnitBytes-length {
+-			return fmt.Errorf("invalid Media Foundation H.264 access unit size %d", length)
++			return fmt.Errorf("invalid video encoder H.264 access unit size %d", length)
+ 		}
+ 		frame := C.GoBytes(data, C.int(length))
+ 		idr, sps, pps := false, false, false
+@@ -218,7 +224,7 @@ func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int,
+ 			case <-s.ctx.Done():
+ 				return nil
+ 			case request := <-s.control:
+-				request.done <- request.apply(encoder, fps, tick)
++				request.done <- request.apply(encoder, fps)
+ 			case s.frames <- unit:
+ 				delivered = true
+ 			}
+@@ -238,7 +244,7 @@ func (s *windowsVideo) ReadVideoAccessUnit() (VideoAccessUnit, error) {
+ 	}
+ }
+ 
+-func (s *windowsVideo) request(apply func(*C.DTWinVideo, *int, *time.Ticker) error) error {
++func (s *windowsVideo) request(apply func(*C.DTWinVideo, *int) error) error {
+ 	request := windowsVideoControl{apply: apply, done: make(chan error, 1)}
+ 	select {
+ 	case s.control <- request:
+@@ -250,11 +256,11 @@ func (s *windowsVideo) request(apply func(*C.DTWinVideo, *int, *time.Ticker) err
+ 
+ func (s *windowsVideo) setBitrateKbps(kbps int) error {
+ 	if kbps <= 0 || kbps > (1<<31-1)/1000 {
+-		return fmt.Errorf("bitrate is outside the Media Foundation range")
++		return fmt.Errorf("bitrate is outside the video encoder range")
+ 	}
+-	return s.request(func(handle *C.DTWinVideo, _ *int, _ *time.Ticker) error {
++	return s.request(func(handle *C.DTWinVideo, _ *int) error {
+ 		if status := C.dt_win_bitrate(handle, C.int(kbps*1000)); status < 0 {
+-			return fmt.Errorf("Media Foundation bitrate update failed (HRESULT 0x%08x)", uint32(status))
++			return fmt.Errorf("video encoder bitrate update failed (HRESULT 0x%08x)", uint32(status))
+ 		}
+ 		return nil
+ 	})
+@@ -264,20 +270,27 @@ func (s *windowsVideo) setFrameRate(fps int) error {
+ 	if fps <= 0 || fps > 240 {
+ 		return fmt.Errorf("frame rate is outside the native capture range")
+ 	}
+-	return s.request(func(_ *C.DTWinVideo, current *int, tick *time.Ticker) error {
++	return s.request(func(_ *C.DTWinVideo, current *int) error {
+ 		*current = fps
+-		tick.Reset(time.Second / time.Duration(fps))
+ 		return nil
+ 	})
+ }
+ 
+ func (s *windowsVideo) requestKeyFrame() error {
+-	return s.request(func(handle *C.DTWinVideo, _ *int, _ *time.Ticker) error {
++	return s.request(func(handle *C.DTWinVideo, _ *int) error {
+ 		if status := C.dt_win_keyframe(handle); status < 0 {
+-			return fmt.Errorf("Media Foundation key-frame request failed (HRESULT 0x%08x)", uint32(status))
++			return fmt.Errorf("video encoder key-frame request failed (HRESULT 0x%08x)", uint32(status))
+ 		}
+ 		return nil
+ 	})
+ }
+ 
+ func (s *windowsVideo) stop() { s.cancel() }
++
++// Whole pictures are large in 4K, and sending one holds up the rest; ask for them half as often.
++func windowsKeyframes(width, height, fps int) int {
++	if width*height > 2_800_000 {
++		return 2 * keyframeIntervalFrames(fps)
++	}
++	return keyframeIntervalFrames(fps)
++}
+diff --git a/internal/airplay/client.go b/internal/airplay/client.go
+index 4faff30..cf7871c 100644
+--- a/internal/airplay/client.go
++++ b/internal/airplay/client.go
+@@ -202,6 +202,8 @@ type DisplayInfo struct {
+ 	HeightPixels      plistNumber      `plist:"heightPixels"`
+ 	WidthPixelsMax    plistNumber      `plist:"widthPixelsMax"`
+ 	HeightPixelsMax   plistNumber      `plist:"heightPixelsMax"`
++	RefreshRate       interface{}      `plist:"refreshRate"`
++	MaxFPS            interface{}      `plist:"maxFPS"`
+ 	HDRInfo           DisplayHDRInfo   `plist:"HDRInfo"`
+ 	HDRSupportedModes []DisplayHDRInfo `plist:"HDRSupportedModes"`
+ }
+diff --git a/internal/airplay/compatibility.go b/internal/airplay/compatibility.go
+index 18d0875..f217054 100644
+--- a/internal/airplay/compatibility.go
++++ b/internal/airplay/compatibility.go
+@@ -1,11 +1,18 @@
+ package airplay
+ 
++import "sync/atomic"
++
+ import (
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
+ )
+ 
++// SwapAudioLayout selects the other sound descriptor, for receivers that stay silent.
++func SwapAudioLayout(swap bool) { swapAudioLayout.Store(swap) }
++
++var swapAudioLayout atomic.Bool
++
+ type audioConnectionLayout uint8
+ 
+ const (
+@@ -112,6 +119,13 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool)
+ 			supportsMediaDataControlSourceVersion(info.SourceVersion)
+ 	policy.audioRFC2198 = info.HasFeature(featureRFC2198Redundancy)
+ 
++	// TV Screen: the first Apple TV 4K accepts streamConnections but was reported
++	// to stay silent with it (doubletake issue 66); controlPort played there.
++	if policy.audioConnections == audioLayoutStreamConnections && (info.Model == "AppleTV6,2") != swapAudioLayout.Load() {
++		policy.audioConnections = audioLayoutControlPort
++		policy.audioMediaDataControl = false
++	}
++
+ 	// The sender gates PTP on both feature 41 and SourceVersion 354.54.6. PTP is
+ 	// meaningful here only after pair-verify actually encrypted the control
+ 	// channel. Receivers which advertise PTP but decline it during SETUP are
+diff --git a/internal/airplay/mirror.go b/internal/airplay/mirror.go
+index e2d93f5..89941e9 100644
+--- a/internal/airplay/mirror.go
++++ b/internal/airplay/mirror.go
+@@ -1017,6 +1017,10 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
+ 		if videoPrepared {
+ 			return nil
+ 		}
++		if info != nil && len(info.Displays) > 0 {
++			d := info.Displays[0]
++			log.Printf("[TV] output %dx%d, maximum %dx%d, refresh %v, max fps %v", d.WidthPixels, d.HeightPixels, d.WidthPixelsMax, d.HeightPixelsMax, d.RefreshRate, d.MaxFPS)
++		}
+ 		selection, selectionErr := info.selectVideoTarget(cfg.VideoCodec, cfg.AutomaticHEVCAvailable, cfg.TargetWidth, cfg.TargetHeight)
+ 		if selectionErr != nil {
+ 			return selectionErr
+@@ -3024,19 +3028,28 @@ func allocateConsecutiveUDPPortsInRange(count, portMin, portMax int) ([]net.Pack
+ 	return nil, fmt.Errorf("no %d consecutive free UDP ports in range %d-%d", count, portMin, portMax)
+ }
+ 
++// listenUDPAnyFamily falls back to IPv4 where IPv6 is switched off.
++func listenUDPAnyFamily(port int) (net.PacketConn, error) {
++	conn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
++	if err != nil {
++		return net.ListenPacket("udp4", fmt.Sprintf(":%d", port))
++	}
++	return conn, nil
++}
++
+ // tryConsecutiveUDP attempts to bind `count` consecutive UDP ports starting at
+ // `base`. When base==0 the first port is OS-assigned and subsequent ports are
+ // base+1, base+2, ... Returns the conns and whether all binds succeeded;
+ // caller is responsible for closing partial results on failure.
+ func tryConsecutiveUDP(base, count int) ([]net.PacketConn, bool) {
+-	first, err := net.ListenPacket("udp", fmt.Sprintf(":%d", base))
++	first, err := listenUDPAnyFamily(base)
+ 	if err != nil {
+ 		return nil, false
+ 	}
+ 	actualBase := first.LocalAddr().(*net.UDPAddr).Port
+ 	conns := []net.PacketConn{first}
+ 	for i := 1; i < count; i++ {
+-		c, err := net.ListenPacket("udp", fmt.Sprintf(":%d", actualBase+i))
++		c, err := listenUDPAnyFamily(actualBase + i)
+ 		if err != nil {
+ 			return conns, false
+ 		}
+diff --git a/internal/airplay/steady_pcm.go b/internal/airplay/steady_pcm.go
+new file mode 100644
+index 0000000..0bf8123
+--- /dev/null
++++ b/internal/airplay/steady_pcm.go
+@@ -0,0 +1,152 @@
++package airplay
++
++import (
++	"encoding/binary"
++	"math"
++	"time"
++)
++
++// steadyPCM turns captured sound into one unbroken stream that runs at exactly
++// 44100 samples per second of the host clock (TV Screen).
++//
++// A sound card's clock is always a little fast or slow. Passed on unchanged, the
++// difference adds up, and the receiver has to patch the sound again and again.
++// Here a windowed-sinc resampler follows the card's true speed instead; the
++// correction is some parts per million and cannot be heard. Gaps in the capture
++// become silence of the same length, and overlaps are cut, so that time never jumps.
++type steadyPCM struct {
++	buffer  []float32 // stereo, interleaved
++	read    float64   // position of the next output sample, in frames of buffer
++	next    time.Time // smoothed capture time of the frame after the buffer
++	started bool
++
++	origin  time.Time // time of output frame 0
++	written uint64
++
++	integral float64
++	speed    float64
++	gaps     int
++}
++
++const (
++	steadyTaps      = 32
++	steadyPhases    = 512
++	steadyMaximum   = 0.004 // never bend the speed by more than 0.4%
++	steadyJump      = 30 * time.Millisecond
++	steadyLongest   = 2 * time.Second
++	steadySmoothing = 64
++)
++
++var steadyKernel = func() (kernel [steadyPhases + 1][steadyTaps]float32) {
++	bessel := func(x float64) float64 {
++		sum, term := 1.0, 1.0
++		for k := 1; k < 40; k++ {
++			term *= (x / 2) / float64(k)
++			sum += term * term
++		}
++		return sum
++	}
++	const beta = 9
++	for phase := range kernel {
++		total := 0.0
++		var row [steadyTaps]float64
++		for tap := range row {
++			x := float64(tap-(steadyTaps/2-1)) - float64(phase)/steadyPhases
++			value := 1.0
++			if x != 0 {
++				value = math.Sin(math.Pi*x) / (math.Pi * x)
++			}
++			edge := x / (steadyTaps / 2)
++			if edge*edge >= 1 {
++				value = 0
++			} else {
++				value *= bessel(beta*math.Sqrt(1-edge*edge)) / bessel(beta)
++			}
++			row[tap] = value
++			total += value
++		}
++		for tap := range row {
++			kernel[phase][tap] = float32(row[tap] / total)
++		}
++	}
++	return kernel
++}()
++
++func (s *steadyPCM) frames() int { return len(s.buffer) / 2 }
++
++// push takes one captured block and returns the steady sound that is ready.
++func (s *steadyPCM) push(block nativePCMBlock) (nativePCMBlock, bool) {
++	samples := block.samples
++	if !s.started {
++		s.started, s.speed = true, 1
++		s.next, s.origin = block.pts, block.pts
++		// Room for the filter before the first sample.
++		s.buffer = make([]float32, 2*(steadyTaps/2))
++		s.read = steadyTaps / 2
++	}
++	phase := block.pts.Sub(s.next)
++	switch {
++	case phase > steadyLongest || phase < -steadyLongest:
++		// The PC slept, or its clock was set: begin again.
++		*s = steadyPCM{gaps: s.gaps + 1}
++		return s.push(block)
++	case phase > steadyJump:
++		s.gaps++
++		missing := int(durationToAudioSamples(phase))
++		s.buffer = append(s.buffer, make([]float32, 2*missing)...)
++		s.next = s.next.Add(audioSamplesDuration(uint64(missing)))
++	case phase < -steadyJump:
++		// Silence was filled in for sound that arrived late after all.
++		extra := min(int(durationToAudioSamples(-phase))*audioBytesPerSampleFrame, len(samples))
++		samples = samples[extra:]
++	default:
++		s.next = s.next.Add(phase / steadySmoothing)
++	}
++	for offset := 0; offset+1 < len(samples); offset += 2 {
++		s.buffer = append(s.buffer, float32(int16(binary.LittleEndian.Uint16(samples[offset:]))))
++	}
++	s.next = s.next.Add(audioSamplesDuration(uint64(len(samples) / audioBytesPerSampleFrame)))
++
++	usable := float64(s.frames()-steadyTaps/2-1) - s.read
++	count := int(usable / (1 + steadyMaximum))
++	if count < 32 {
++		return nativePCMBlock{}, false
++	}
++	// How far the sound under the read position is from the time it will be sent for.
++	pts := s.origin.Add(audioSamplesDuration(s.written))
++	at := s.next.Add(-time.Duration((float64(s.frames()) - s.read) / audioSampleRate * float64(time.Second)))
++	wrong := at.Sub(pts).Seconds()
++	seconds := float64(count) / audioSampleRate
++	s.integral = math.Max(-steadyMaximum, math.Min(steadyMaximum, s.integral-wrong*0.0625*seconds))
++	s.speed = 1 + math.Max(-steadyMaximum, math.Min(steadyMaximum, s.integral-wrong*0.5))
++
++	out := make([]byte, count*audioBytesPerSampleFrame)
++	for index := 0; index < count; index++ {
++		whole := int(s.read)
++		position := (s.read - float64(whole)) * steadyPhases
++		row := int(position)
++		blend := float32(position - float64(row))
++		a, b := &steadyKernel[row], &steadyKernel[row+1]
++		from := s.buffer[2*(whole-(steadyTaps/2-1)):]
++		from = from[:2*steadyTaps]
++		var left, right float32
++		for tap := 0; tap < steadyTaps; tap++ {
++			weight := a[tap] + (b[tap]-a[tap])*blend
++			left += from[2*tap] * weight
++			right += from[2*tap+1] * weight
++		}
++		binary.LittleEndian.PutUint16(out[index*4:], uint16(steadyRound(left)))
++		binary.LittleEndian.PutUint16(out[index*4+2:], uint16(steadyRound(right)))
++		s.read += s.speed
++	}
++	s.written += uint64(count)
++	if used := int(s.read) - steadyTaps/2; used > 0 {
++		s.buffer = s.buffer[:copy(s.buffer, s.buffer[2*used:])]
++		s.read -= float64(used)
++	}
++	return nativePCMBlock{samples: out, pts: pts}, true
++}
++
++func steadyRound(v float32) int16 {
++	return int16(math.Round(math.Max(-32768, math.Min(32767, float64(v)))))
++}
+diff --git a/internal/airplay/steady_pcm_test.go b/internal/airplay/steady_pcm_test.go
+new file mode 100644
+index 0000000..045e578
+--- /dev/null
++++ b/internal/airplay/steady_pcm_test.go
+@@ -0,0 +1,111 @@
++package airplay
++
++import (
++	"encoding/binary"
++	"math"
++	"math/rand"
++	"testing"
++	"time"
++)
++
++// A card that runs fast or slow, delivers unevenly, and pauses, must still give an
++// unbroken tone of the right length at the right time.
++func TestSteadyPCM(t *testing.T) {
++	for _, ppm := range []float64{0, 60, -60, 300, -1000} {
++		for _, pauses := range []bool{false, true} {
++			r := rand.New(rand.NewSource(1))
++			s := &steadyPCM{}
++			begin := time.Unix(1000, 0)
++			rate := audioSampleRate * (1 + ppm/1e6)
++			const tone = 997.0
++			var got []float64
++			var first, expect time.Time
++			sample := 0
++			worst := 0.0
++			for sample < audioSampleRate*120 {
++				n := 441
++				b := make([]byte, n*4)
++				for i := 0; i < n; i++ {
++					v := int16(16000 * math.Sin(2*math.Pi*tone*float64(sample+i)/rate))
++					binary.LittleEndian.PutUint16(b[i*4:], uint16(v))
++					binary.LittleEndian.PutUint16(b[i*4+2:], uint16(v))
++				}
++				true_ := begin.Add(time.Duration(float64(sample) / rate * 1e9))
++				sample += n
++				if pauses && sample/audioSampleRate%20 == 19 {
++					continue // the card is quiet for a second
++				}
++				jitter := time.Duration(r.Float64() * 1e6)
++				o, ok := s.push(nativePCMBlock{samples: b, pts: true_.Add(jitter)})
++				if !ok {
++					continue
++				}
++				if first.IsZero() {
++					first, expect = o.pts, o.pts
++				}
++				if d := math.Abs(float64(o.pts.Sub(expect))); d > 25000 {
++					t.Fatalf("time jumped by %v ns", d)
++				}
++				for i := 0; i < len(o.samples); i += 4 {
++					got = append(got, float64(int16(binary.LittleEndian.Uint16(o.samples[i:]))))
++				}
++				expect = first.Add(audioSamplesDuration(uint64(len(got))))
++				// content must belong to the time it is sent for
++				if sample > audioSampleRate*20 {
++					w := math.Abs(s.next.Add(-time.Duration((float64(s.frames()) - s.read) / audioSampleRate * 1e9)).Sub(expect).Seconds())
++					worst = math.Max(worst, w)
++				}
++			}
++			if pauses {
++				if s.gaps == 0 {
++					t.Fatal("pauses were not filled")
++				}
++				t.Logf("%5.0f ppm with pauses: %d gaps filled, worst timing error %.2f ms", ppm, s.gaps, worst*1e3)
++				continue
++			}
++			// distortion: remove the tone from short windows, see what is left
++			bad := 0.0
++			for at := audioSampleRate * 20; at+4410 < len(got); at += 44100 {
++				window := got[at : at+4410]
++				residual := func(f float64) float64 {
++					var ss, cc, sc, xs, xc float64
++					for i, v := range window {
++						p, q := math.Sincos(2 * math.Pi * f * float64(i) / audioSampleRate)
++						ss, cc, sc, xs, xc = ss+p*p, cc+q*q, sc+p*q, xs+v*p, xc+v*q
++					}
++					det := ss*cc - sc*sc
++					a, b := (xs*cc-xc*sc)/det, (xc*ss-xs*sc)/det
++					left := 0.0
++					for i, v := range window {
++						p, q := math.Sincos(2 * math.Pi * f * float64(i) / audioSampleRate)
++						left += (v - a*p - b*q) * (v - a*p - b*q)
++					}
++					return math.Sqrt(left/4410) / (16000 / math.Sqrt2)
++				}
++				low, high := tone*.998, tone*1.002
++				for k := 0; k < 40; k++ { // narrow in on the exact pitch
++					a, b := low+(high-low)*.382, low+(high-low)*.618
++					if residual(a) < residual(b) {
++						high = b
++					} else {
++						low = a
++					}
++				}
++				best := residual((low + high) / 2)
++				bad = math.Max(bad, best)
++			}
++			t.Logf("%5.0f ppm: speed found %.0f ppm, distortion %.4f%%, worst timing error %.2f ms", ppm, (s.integral)*1e6, bad*100, worst*1e3)
++			if bad > 0.001 || worst > 0.002 {
++				t.Fatal("not steady")
++			}
++		}
++	}
++}
++
++func BenchmarkSteadyPCM(b *testing.B) {
++	s, pts, block := &steadyPCM{}, time.Unix(1, 0), make([]byte, 441*4)
++	for i := 0; i < b.N; i++ {
++		s.push(nativePCMBlock{samples: block, pts: pts})
++		pts = pts.Add(10 * time.Millisecond)
++	}
++}
+diff --git a/internal/airplay/tvscreen_test.go b/internal/airplay/tvscreen_test.go
+new file mode 100644
+index 0000000..df0bc40
+--- /dev/null
++++ b/internal/airplay/tvscreen_test.go
+@@ -0,0 +1,38 @@
++package airplay
++
++import "testing"
++
++func TestTVScreenFirstAppleTV4K(t *testing.T) {
++	d := DisplayInfo{WidthPixels: 1280, HeightPixels: 720, WidthPixelsMax: 3840, HeightPixelsMax: 2160}
++	info := &ReceiverInfo{Model: "AppleTV6,2", Displays: []DisplayInfo{d}}
++	got, err := info.selectVideoTarget(VideoCodecAuto, false, 1920, 1080)
++	h, err2 := info.selectVideoTarget(VideoCodecH264, false, 1920, 1080)
++	t.Log(got, err, h, err2)
++	if h.width != 1920 || h.height != 1080 || got.width != 1920 || got.height != 1080 {
++		t.Fatal("still 720p")
++	}
++}
++
++func TestTVScreenMacBookShape(t *testing.T) {
++	d := DisplayInfo{WidthPixels: 1920, HeightPixels: 1080, WidthPixelsMax: 3420, HeightPixelsMax: 2214}
++	info := &ReceiverInfo{Model: "Mac15,13", Displays: []DisplayInfo{d}}
++	if got, err := info.selectVideoTarget(VideoCodecAuto, false, 1920, 1242); err != nil || got.width != 1920 || got.height != 1242 {
++		t.Fatal(got, err)
++	}
++	if got, _ := info.selectVideoTarget(VideoCodecAuto, false, 1920, 1080); got.width != 1920 || got.height != 1080 {
++		t.Fatal(got)
++	}
++}
++
++func TestTVScreen4K(t *testing.T) {
++	tv := &ReceiverInfo{Displays: []DisplayInfo{{WidthPixels: 1280, HeightPixels: 720, WidthPixelsMax: 3840, HeightPixelsMax: 2160}}}
++	mac := &ReceiverInfo{Displays: []DisplayInfo{{WidthPixels: 1920, HeightPixels: 1080, WidthPixelsMax: 3420, HeightPixelsMax: 2214}}}
++	for _, c := range []struct {
++		r    *ReceiverInfo
++		w, h int
++	}{{tv, 3840, 2160}, {tv, 2560, 1440}, {mac, 3420, 2214}, {mac, 2560, 1656}} {
++		if got, err := c.r.selectVideoTarget(VideoCodecAuto, false, c.w, c.h); err != nil || got.width != c.w || got.height != c.h || got.codec != VideoCodecH264 {
++			t.Fatal(got, err)
++		}
++	}
++}
+diff --git a/internal/airplay/video_codec.go b/internal/airplay/video_codec.go
+index 75f55a9..aa48355 100644
+--- a/internal/airplay/video_codec.go
++++ b/internal/airplay/video_codec.go
+@@ -82,9 +82,20 @@ func (i *ReceiverInfo) selectVideoTarget(requested VideoCodec, automaticHEVCAvai
+ 		return width &^ 1, height &^ 1
+ 	}
+ 
++	// TV Screen: an explicit size may use the decoder's stated maximum when the
++	// receiver's nominal canvas is smaller (720p on some Apple TVs) or has another
++	// shape (1080p on a MacBook, whose screen is taller).
++	explicitCanvas := func() (int, int) {
++		width, height := i.h264VideoCanvas()
++		if maximumWidth, maximumHeight := i.MaxVideoSize(); targetWidth > 0 && (!automaticHEVCAvailable || targetWidth*targetHeight <= 2_800_000) && maximumWidth >= 1920 && maximumHeight >= 1080 {
++			width, height = max(width, min(maximumWidth, targetWidth)), max(height, min(maximumHeight, targetHeight))
++		}
++		return width, height
++	}
++
+ 	switch requested {
+ 	case VideoCodecH264:
+-		width, height := fitTarget(i.h264VideoCanvas())
++		width, height := fitTarget(explicitCanvas())
+ 		return videoSelection{codec: VideoCodecH264, width: width, height: height, reason: "explicit H.264"}, nil
+ 	case VideoCodecHEVC:
+ 		maximumWidth, maximumHeight, err := i.videoCanvas(VideoCodecHEVC)
+@@ -94,7 +105,7 @@ func (i *ReceiverInfo) selectVideoTarget(requested VideoCodec, automaticHEVCAvai
+ 		width, height := fitTarget(maximumWidth, maximumHeight)
+ 		return videoSelection{codec: VideoCodecHEVC, width: width, height: height, reason: "explicit HEVC"}, nil
+ 	case VideoCodecAuto:
+-		h264Width, h264Height := i.h264VideoCanvas()
++		h264Width, h264Height := explicitCanvas()
+ 		width, height := fitTarget(h264Width, h264Height)
+ 		if automaticHEVCAvailable && i.supportsVideoCodec(VideoCodecHEVC) {
+ 			maximumWidth, maximumHeight, highResolution := i.highResolutionVideoCanvas()

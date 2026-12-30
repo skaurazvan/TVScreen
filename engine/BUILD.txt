@@ -1,0 +1,17 @@
+tvscreen-engine.exe = doubletake (https://github.com/omarroth/doubletake, commit 456ae033578bd012f51470a697bf281e023e516e, LGPL 3)
+plus tvscreen.patch, linked with x264 (https://github.com/mirror/x264, commit c24e06c2e184345ceb33eb20a15d1024d9fd3497, GPL 2 or later).
+The engine as a whole is under the GNU GPL version 3.
+
+TVScreen-source.zip, next to each release, holds the complete source of the engine: doubletake with the changes and its
+Go modules (vendor), and x264.
+
+x264, on Linux with mingw-w64:
+  ./configure --host=x86_64-w64-mingw32 --cross-prefix=x86_64-w64-mingw32- --enable-static --disable-cli --prefix=$WIN && make install
+Engine:
+  CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc CGO_CFLAGS="-O2 -I$WIN/include" CGO_LDFLAGS="-L$WIN/lib -static" \
+  go build -mod=vendor -trimpath -tags no_gstreamer -ldflags="-s -w" -o tvscreen-engine.exe ./cmd/doubletake
+Program: build.sh in src (mcs and the .NET Framework 4.7.2 reference assemblies).
+Installer: makensis -DVERSION=1.5.0 -DAPP=<folder with the program> src/installer/TVScreen.nsi
+
+The virtual-monitor calls follow AirBridge (MIT) and parsec-vdd by nomi-san (MIT).
+Parsec's driver is not part of this project: the program downloads it from Parsec, and checks it, after you agree.
