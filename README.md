@@ -4,7 +4,7 @@
 
 Use an Apple TV or a MacBook as a wireless second monitor for a Windows PC, or copy the PC's screen to it.
 
-**[Download TV Screen](https://github.com/skaurazvan/TVScreen/releases/latest/download/TVScreen-Setup.exe)** (Windows 10 or 11, 64-bit)
+**[Download TV Screen](https://github.com/skaurazvan/TVScreen/raw/main/updates/TVScreen-Setup-1.5.1.exe)** (Windows 10 or 11, 64-bit)
 
 - Finds the Apple TV or Mac on your network by itself
 - Second monitor or copy of your screen, with sound
@@ -13,7 +13,7 @@ Use an Apple TV or a MacBook as a wireless second monitor for a Windows PC, or c
 
 ## First time
 
-1. Run `TVScreen-Setup.exe`. The installer has no paid signing certificate, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
+1. Run the installer. It has no paid signing certificate, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 2. Open TV Screen from the Start menu and press **Set up**. This allows the program through the Windows firewall, for your own network only, and installs Parsec's free second-monitor driver.
 3. Wake the Apple TV, press **Connect**, and type the code it shows.
 
@@ -30,6 +30,6 @@ More help: [README.txt](docs/README.txt)
 
 ## Source and licence
 
-`src` is the program (C#) and its installer, `engine` holds the changes to [doubletake](https://github.com/omarroth/doubletake), which does the AirPlay work. The complete engine source is `TVScreen-source.zip` in each [release](https://github.com/skaurazvan/TVScreen/releases). See [BUILD.txt](engine/BUILD.txt).
+`src` is the program (C#) and its installer, `engine` holds the changes to [doubletake](https://github.com/omarroth/doubletake), which does the AirPlay work. The complete engine source is [TVScreen-source.zip](engine/TVScreen-source.zip). `updates` holds the newest installer, which the program itself reads. See [BUILD.txt](engine/BUILD.txt).
 
 Free software under the [GNU GPL version 3](LICENSE), without any warranty. This project is not made, supported or approved by Apple or Parsec. Apple TV, AirPlay and MacBook are trademarks of Apple Inc.

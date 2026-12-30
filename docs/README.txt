@@ -1,4 +1,4 @@
-TV SCREEN 1.5
+TV SCREEN 1.5.1
 Use an Apple TV or a MacBook as a wireless second monitor.
 
 FIRST TIME
@@ -61,4 +61,4 @@ The Parsec Virtual Display Driver stays, because other programs may use it; it i
 ABOUT
 Project page and source code: https://github.com/skaurazvan/TVScreen
 Free software under the GNU GPL version 3, without any warranty. Not made or supported by Apple.
-To look for updates the program asks github.com for the newest version number. It sends nothing else.
+To look for updates the program asks GitHub for the newest version number. It sends nothing else.

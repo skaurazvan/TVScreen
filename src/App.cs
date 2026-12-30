@@ -18,7 +18,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("TV Screen")]
 [assembly: AssemblyProduct("TV Screen")]
-[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
 
 static class Program
 {
@@ -377,7 +377,7 @@ class MainForm : Form
         updateBox = Put(this, new CardPanel(), 24, 262, 512, 50); updateBox.Fill = updateBox.BackColor = Color.FromArgb(24, 46, 42); updateBox.Edge = Color.FromArgb(44, 110, 92); updateBox.Visible = false;
         PictureBox uh = Put(updateBox, new PictureBox(), 14, 11, 28, 28); uh.BackColor = updateBox.Fill; uh.Paint += delegate(object o, PaintEventArgs e) { Ui.Icon(e.Graphics, "down", new RectangleF(3, 3, uh.Width - 6, uh.Height - 6), Ui.Good); };
         updateText = Put(updateBox, new Label(), 52, 6, 190, 38); updateText.BackColor = updateBox.Fill; updateText.TextAlign = ContentAlignment.MiddleLeft;
-        LinkLabel what = Put(updateBox, new LinkLabel(), 244, 6, 80, 38); what.Text = "What's new"; what.TextAlign = ContentAlignment.MiddleLeft; what.BackColor = updateBox.Fill; what.LinkColor = Color.FromArgb(140, 220, 190); what.ActiveLinkColor = Color.White; what.LinkBehavior = LinkBehavior.HoverUnderline; what.Click += delegate { try { Process.Start(Updates.Page + "/releases/latest"); } catch (Exception) { } };
+        LinkLabel what = Put(updateBox, new LinkLabel(), 244, 6, 80, 38); what.Text = "What's new"; what.TextAlign = ContentAlignment.MiddleLeft; what.BackColor = updateBox.Fill; what.LinkColor = Color.FromArgb(140, 220, 190); what.ActiveLinkColor = Color.White; what.LinkBehavior = LinkBehavior.HoverUnderline; what.Click += delegate { try { Process.Start(Updates.Page + "/blob/main/CHANGELOG.md"); } catch (Exception) { } };
         BigButton later = Button(updateBox, "Later", null, 330, 9, 72, 32, delegate { if (updating) return; set.Set("skip", fresh == null ? "" : fresh.Number.ToString()); updateBox.Visible = offered = false; CheckSetup(); }); later.Quiet = true; later.BackColor = updateBox.Fill;
         updateBtn = Button(updateBox, "Update", null, 410, 9, 90, 32, delegate { Update_(); }); updateBtn.BackColor = updateBox.Fill;
 
