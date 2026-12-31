@@ -11,7 +11,7 @@ Engine:
   CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc CGO_CFLAGS="-O2 -I$WIN/include" CGO_LDFLAGS="-L$WIN/lib -static" \
   go build -mod=vendor -trimpath -tags no_gstreamer -ldflags="-s -w" -o tvscreen-engine.exe ./cmd/doubletake
 Program: build.sh in src (mcs and the .NET Framework 4.7.2 reference assemblies).
-Installer: makensis -DVERSION=1.5.1 -DAPP=<folder with the program> src/installer/TVScreen.nsi
+Installer: makensis -DVERSION=1.5.2 -DAPP=<folder with the program> src/installer/TVScreen.nsi
 
 The virtual-monitor calls follow AirBridge (MIT) and parsec-vdd by nomi-san (MIT).
 Parsec's driver is not part of this project: the program downloads it from Parsec, and checks it, after you agree.

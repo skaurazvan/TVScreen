@@ -8,6 +8,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -18,7 +19,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("TV Screen")]
 [assembly: AssemblyProduct("TV Screen")]
-[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.5.2.0")]
 
 static class Program
 {
@@ -149,6 +150,21 @@ static class Setup
 class Tv
 {
     public string Name, Model, Ip, Id; public int Port;
+    public DateTime Seen, Added = DateTime.UtcNow; public int State;                                        // when it last answered; one of these
+    public const int Looking = 0, Online = 1, Offline = 2;
+    public string Now { get { return State == Online ? "Online" : State == Offline ? "Offline" : "Looking..."; } }
+    public Color NowTint { get { return State == Online ? Ui.Good : State == Offline ? Ui.Dim : Ui.Accent; } }
+    public bool Same(Tv t) { return !string.IsNullOrEmpty(Id) && !string.IsNullOrEmpty(t.Id) ? string.Equals(Id, t.Id, StringComparison.OrdinalIgnoreCase) : Ip == t.Ip; }
+
+    // One screen as text for the settings file.
+    public string Pack() { return string.Join("|", new[] { Name, Model, Ip, Port.ToString(), Id }.Select(delegate(string x) { return Uri.EscapeDataString(x ?? ""); }).ToArray()); }
+    public static Tv Unpack(string s)
+    {
+        string[] p = s.Split(new char[] { '|' }); int port; IPAddress ip; if (p.Length != 5) return null;
+        for (int i = 0; i < 5; i++) p[i] = Uri.UnescapeDataString(p[i]);
+        if (!IPAddress.TryParse(p[2], out ip) || !int.TryParse(p[3], out port)) return null;
+        Tv t = new Tv(); t.Name = p[0]; t.Model = p[1]; t.Ip = p[2]; t.Port = port; t.Id = p[4]; return t;
+    }
     public bool Apple { get { return (Model ?? "").StartsWith("AppleTV"); } }
     public bool Mac { get { string m = Model ?? ""; return m.StartsWith("Mac") || m.StartsWith("iMac"); } }
     public string It { get { return Mac ? "Mac" : "TV"; } }                      // for sentences: the TV, the Mac
@@ -248,7 +264,7 @@ class MainForm : Form
     readonly object logGate = new object(); readonly string logFile = Path.Combine(Program.Data, "last-connection.log");
 
     readonly NotifyIcon tray = new NotifyIcon(); ToolStripItem trayConnect; EventWaitHandle showAgain, quitNow; bool exiting;
-    readonly bool quiet, updated; CardPanel updateBox; Label updateText; BigButton updateBtn; NewVersion fresh; bool updating, offered; DateTime looked; int rejoin; Tv rejoinTo;
+    readonly bool quiet, updated; CardPanel updateBox; Label updateText; BigButton updateBtn; NewVersion fresh; bool updating, offered; bool byHand; DateTime scanFrom, lastCheck; int idleFor, checks; DateTime looked; int rejoin; Tv rejoinTo;
 
     static int S(int v) { return Ui.S(v); }
     Tv Current { get { return chosen >= 0 && chosen < found.Count ? found[chosen] : null; } }
@@ -270,21 +286,78 @@ class MainForm : Form
         if (set.Get("tv_ip", "") != "")
         {
             Tv t = new Tv(); t.Name = set.Get("tv_name", "Apple TV"); t.Ip = set.Get("tv_ip", ""); t.Id = set.Get("tv_id", ""); t.Model = set.Get("tv_model", "AppleTV");
-            picked = true; int port; t.Port = int.TryParse(set.Get("tv_port", "7000"), out port) ? port : 7000; AddTv(t);
+            picked = true; int port; t.Port = int.TryParse(set.Get("tv_port", "7000"), out port) ? port : 7000; AddTv(t, false);
             if (set.On("reconnect", false)) { rejoin = 180; rejoinTo = t; }
         }
-        tick.Interval = 1000;
+        foreach (string s in set.Get("screens", "").Split(new char[] { ';' })) { Tv t = s.Length == 0 ? null : Tv.Unpack(s); if (t != null && !found.Exists(t.Same)) AddTv(t, false); }
+        lastCheck = scanFrom = DateTime.UtcNow; tick.Interval = 1000;
         tick.Tick += delegate { if (scan != null && ++scanning == 15 && found.Count == 0) Say("Nothing found yet. Wake the Apple TV or Mac, and use the same network as this PC.", Ui.Warn, "alert"); };
-        tick.Tick += delegate { Rejoin(); if (set.On("updates", true) && (DateTime.UtcNow - looked).TotalHours > 12) Look(false); };
+        tick.Tick += delegate { Watch(); Rejoin(); if (set.On("updates", true) && (DateTime.UtcNow - looked).TotalHours > 12) Look(false); };
         looked = DateTime.UtcNow.AddHours(-12).AddSeconds(8);          // first look a few seconds after opening
         tick.Start();
+    }
+
+    // Keeps the search going and works out which screens are awake: a screen that is there answers
+    // every few seconds, so half a minute of silence means that it is off or away.
+    void Watch()
+    {
+        DateTime now = DateTime.UtcNow; bool slept = Math.Abs((now - lastCheck).TotalSeconds) > 20; lastCheck = now;
+        if (busy || connected || closing || updating || cast != null) { idleFor = 0; return; }
+        if (slept) { SearchAgain(); return; }                        // the PC was asleep: everything may have changed
+        if (scan == null) { if (++idleFor % 5 == 0 && File.Exists(Program.Engine)) StartScan(); return; }
+        double searched = (now - scanFrom).TotalSeconds; bool change = false; Tv was = Current; int before = was == null ? -1 : was.State;
+        foreach (Tv t in found)
+        {
+            int s = (now - t.Seen).TotalSeconds < 30 ? Tv.Online : searched < 12 || (now - t.Added).TotalSeconds < 12 ? t.State : Tv.Offline;
+            if (s != t.State) { t.State = s; change = true; }
+        }
+        // Screens typed by hand may not announce themselves: knock on the door instead.
+        if (checks++ % 10 == 0) foreach (Tv t in found) if (string.IsNullOrEmpty(t.Id)) Knock(t);
+        // The last used screen is away and another one is awake: offer that one, unless chosen by hand.
+        if (was != null && was.State == Tv.Offline && !byHand && rejoin <= 0)
+        {
+            int at = found.FindIndex(delegate(Tv x) { return x.State == Tv.Online && x.Apple; }); if (at < 0) at = found.FindIndex(delegate(Tv x) { return x.State == Tv.Online; });
+            if (at >= 0) { chosen = at; lastProblem = null; Announce(); Refreshed(); return; }
+        }
+        if (change) { if (was != null && was.State != before) Announce(); Refreshed(); }
+    }
+
+    void Knock(Tv t)
+    {
+        Work(delegate
+        {
+            bool there = false;
+            try { using (System.Net.Sockets.TcpClient c = new System.Net.Sockets.TcpClient()) { IAsyncResult r = c.BeginConnect(t.Ip, t.Port, null, null); if (r.AsyncWaitHandle.WaitOne(2000)) { c.EndConnect(r); there = true; } } } catch (Exception) { }
+            if (there) Post(delegate { t.Seen = DateTime.UtcNow; });
+        });
+    }
+
+    void SearchAgain()
+    {
+        if (busy || connected || cast != null) return;
+        foreach (Tv t in found) { t.State = Tv.Looking; t.Seen = DateTime.MinValue; }
+        checks = 0; lastProblem = null; StopScan(); StartScan(); Say("Looking for your screens...", Ui.Accent, "search"); Refreshed();
+    }
+
+    void Forget()
+    {
+        Tv keep = Current; found.RemoveAll(delegate(Tv t) { return t.State == Tv.Offline; });
+        chosen = keep == null ? -1 : found.IndexOf(keep); if (chosen < 0 && found.Count > 0) chosen = 0;
+        lastProblem = null; if (keep != null && !found.Contains(keep)) { byHand = picked = false; set.Set("tv_ip", ""); }
+        Keep(); if (Current == null) Say("Looking for your screens...", Ui.Accent, "search"); else Announce(); Refreshed();
+    }
+
+    // Remembers all screens for the next time.
+    void Keep()
+    {
+        string all = string.Join(";", found.Take(30).Select(delegate(Tv t) { return t.Pack(); }).ToArray()); if (all != set.Get("screens", "")) set.Set("screens", all);
     }
 
     // Connects by itself after opening, once the last used screen has answered.
     void Rejoin()
     {
         if (rejoin <= 0) return;
-        rejoin--; if (scan == null && rejoin % 5 == 0) StartScan();
+        rejoin--;
         if (rejoinTo == null && !busy && !connected && cast == null) { rejoin = 0; Connect(); }
     }
 
@@ -460,8 +533,10 @@ class MainForm : Form
     {
         if (busy || connected) return;
         menu.Items.Clear();
-        for (int i = 0; i < found.Count; i++) { int at = i; ToolStripItem m = menu.Items.Add((i == chosen ? "\u2713  " : "     ") + found[i].Name + "   \u2022   " + found[i].Kind, null, delegate { chosen = at; picked = true; rejoin = 0; Announce(); Refreshed(); }); m.Padding = new Padding(0, S(5), 0, S(5)); }
+        foreach (Tv one in found.OrderBy(delegate(Tv t) { return t.State == Tv.Online ? 0 : t.State == Tv.Looking ? 1 : 2; }).ToArray()) { int i = found.IndexOf(one); Tv it = one; ToolStripItem m = menu.Items.Add((i == chosen ? "\u2713  " : "     ") + found[i].Name + "   \u2022   " + one.Kind + "   \u2022   " + one.Now, null, delegate { if (!found.Contains(it)) return; chosen = found.IndexOf(it); picked = byHand = true; rejoin = 0; lastProblem = null; Announce(); Refreshed(); }); if (one.State != Tv.Online) m.Tag = Ui.Dim; m.Padding = new Padding(0, S(5), 0, S(5)); }
         if (found.Count > 0) menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("     Search again", null, delegate { SearchAgain(); }).Padding = new Padding(0, S(3), 0, S(3));
+        if (found.Exists(delegate(Tv t) { return t.State == Tv.Offline; })) menu.Items.Add("     Forget the offline screens", null, delegate { Forget(); }).Padding = new Padding(0, S(3), 0, S(3));
         menu.Items.Add("     How to use a MacBook...", null, delegate { Guide(true); }).Padding = new Padding(0, S(3), 0, S(3));
         menu.Items.Add("     Type its address...", null, delegate { TypeAddress(); });
         ToolStripItem again = menu.Items.Add("     Pair again with a new code", null, delegate { wantPair = true; Connect(); }); again.Enabled = Current != null;
@@ -492,6 +567,7 @@ class MainForm : Form
     {
         bool idle = !busy && !connected; Tv t = Current;
         device.Text = t == null ? "Looking for your screens..." : t.Name; device.Sub = t == null ? "Apple TV, Mac or AirPlay TV. Not found? Click here" : t.Kind; device.Picture = t == null ? "box" : t.Picture; device.Enabled = idle;
+        device.State = t == null || !FirewallDone ? null : connected ? "Connected" : cast != null ? null : t.Now; device.StateTint = connected ? Ui.Good : t == null ? Ui.Dim : t.NowTint;
         string it = t == null ? "TV" : t.It; hero.Laptop = t != null && t.Mac;
         second.Sub = "The " + it + " is an extra screen next to yours"; copy.Sub = "The " + it + " shows the same as your main screen";
         sound.Text = "Sound on the " + it; sound.Sub = "Plays the PC's sound through the " + it; mute.Sub = "Turn this off if the " + it + " goes silent"; other.Sub = "Turn this on if the " + it + " stays silent";
@@ -519,7 +595,7 @@ class MainForm : Form
     {
         if (scan != null || closing || busy || connected) return;
         if (!FirewallDone) { if (lastProblem == null) Say("Welcome. Press Set up first.", Ui.Accent, "shield"); return; }
-        scanning = 0;
+        scanning = 0; scanFrom = DateTime.UtcNow;
         EngineProcess s = new EngineProcess(); scan = s;
         s.Line = delegate(string l)
         {
@@ -528,7 +604,7 @@ class MainForm : Form
             {
                 Dictionary<string, object> d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(l);
                 Tv t = new Tv(); t.Name = (string)d["name"]; t.Model = d["model"] as string; t.Ip = (string)d["ip"]; t.Port = Convert.ToInt32(d["port"]); t.Id = d["id"] as string;
-                Post(delegate { if (rejoinTo != null && (string.IsNullOrEmpty(t.Id) ? t.Ip == rejoinTo.Ip : string.Equals(t.Id, rejoinTo.Id, StringComparison.OrdinalIgnoreCase))) rejoinTo = null; AddTv(t); });
+                Post(delegate { if (rejoinTo != null && (string.IsNullOrEmpty(t.Id) ? t.Ip == rejoinTo.Ip : string.Equals(t.Id, rejoinTo.Id, StringComparison.OrdinalIgnoreCase))) rejoinTo = null; AddTv(t, true); });
             }
             catch (Exception) { }
         };
@@ -537,22 +613,28 @@ class MainForm : Form
     }
     void StopScan() { EngineProcess s = scan; scan = null; if (s != null) ThreadPool.QueueUserWorkItem(delegate { s.Stop(); }); }
 
-    void AddTv(Tv t)
+    void AddTv(Tv t, bool awake)
     {
+        if (awake) { t.State = Tv.Online; t.Seen = DateTime.UtcNow; }
         for (int i = 0; i < found.Count; i++)
         {
-            bool ids = !string.IsNullOrEmpty(t.Id) && !string.IsNullOrEmpty(found[i].Id);
-            if (ids ? !string.Equals(found[i].Id, t.Id, StringComparison.OrdinalIgnoreCase) : found[i].Ip != t.Ip) continue;
-            bool renamed = found[i].Name != t.Name; found[i] = t; if (renamed && i == chosen) Announce(); Refreshed(); return;
+            if (!found[i].Same(t)) continue;
+            Tv f = found[i]; bool news = f.Name != t.Name || f.State != t.State;      // the same object stays: an open menu refers to it
+            f.Name = t.Name; f.Model = t.Model; f.Ip = t.Ip; f.Port = t.Port; f.State = t.State; f.Seen = t.Seen; if (!string.IsNullOrEmpty(t.Id)) f.Id = t.Id; Keep(); if (news && i == chosen) Announce(); if (news) Refreshed(); return;
         }
-        found.Add(t);
+        found.Add(t); if (awake) Keep();
         // Prefer an Apple TV over other AirPlay screens, such as the television itself,
         // unless another one was used last time or chosen by hand.
         if (Current == null || (t.Apple && !Current.Apple && !picked)) chosen = found.Count - 1;
         Announce(); Refreshed();
     }
 
-    void Announce() { if (!busy && !connected && lastProblem == null && FirewallDone && Current != null) Say("Found " + Current.Name + ". Press Connect.", Ui.Accent, "check"); }
+    void Announce() { if (!busy && !connected && lastProblem == null && FirewallDone && Current != null)
+    {
+        if (Current.State == Tv.Online) Say("Found " + Current.Name + ". Press Connect.", Ui.Accent, "check");
+        else if (Current.State == Tv.Offline) Say(Current.Name + " is offline. Wake it, or choose another screen.", Ui.Warn, "alert");
+        else Say("Looking for " + Current.Name + "...", Ui.Accent, "search");
+    } }
 
     // What to set on the Apple TV or the Mac, and here.
     void Guide(bool mac)
@@ -605,8 +687,8 @@ class MainForm : Form
         string a = Prompt("Type the address of the screen", "Apple TV: Settings > Network. Mac: System Settings > Network > Details. For example 192.168.1.42", "box");
         if (string.IsNullOrEmpty(a)) return;
         IPAddress ip; if (!IPAddress.TryParse(a.Trim(), out ip)) { Say("That is not an address like 192.168.1.42.", Ui.Warn, "alert"); return; }
-        Tv t = new Tv(); t.Name = "Screen at " + ip; t.Model = ""; t.Ip = ip.ToString(); t.Port = 7000; t.Id = "";
-        AddTv(t); picked = true; chosen = found.FindIndex(delegate(Tv x) { return x.Ip == t.Ip; }); Announce(); Refreshed();
+        Tv t = new Tv(); t.Name = "Screen at " + ip; t.Model = ""; t.Ip = ip.ToString(); t.Port = 7000; t.Id = ""; checks = 0;
+        AddTv(t, false); Keep(); picked = byHand = true; chosen = found.FindIndex(delegate(Tv x) { return x.Ip == t.Ip; }); Announce(); Refreshed();
     }
 
     string Prompt(string title, string text, string picture)

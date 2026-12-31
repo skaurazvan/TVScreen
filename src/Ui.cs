@@ -201,7 +201,7 @@ class BigButton : Pressable
 // A card with an icon, a title and a line of explanation.
 class CardButton : Pressable
 {
-    public string Picture, Sub; public bool Selected, Chevron; public Color Tint = Ui.Accent;
+    public string Picture, Sub, State; public Color StateTint; public bool Selected, Chevron; public Color Tint = Ui.Accent;
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = Begin(e); RectangleF r = Frame;
@@ -218,6 +218,12 @@ class CardButton : Pressable
             int h = b.Height, top = tall ? pad : (Height - h - Font.Height) / 2;
             Ui.Write(g, Text, b, new Rectangle(x, top, Width - x - right, h + 2), title, TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
             Ui.Write(g, Sub, Font, new Rectangle(x, top + h, Width - x - pad, Height - top - h - Ui.S(4)), Ui.Dim, TextFormatFlags.Left | (tall ? TextFormatFlags.WordBreak : TextFormatFlags.EndEllipsis));
+        }
+        if (!string.IsNullOrEmpty(State))
+        {
+            int w = TextRenderer.MeasureText(g, State, Font, Size.Empty, TextFormatFlags.NoPadding).Width + 2, sx = Width - Ui.S(42) - w; float d = Ui.S(8);
+            Ui.Write(g, State, Font, new Rectangle(sx, (Height - Font.Height) / 2, w + 2, Font.Height + 2), StateTint, TextFormatFlags.Left | TextFormatFlags.NoPadding);
+            using (SolidBrush b = new SolidBrush(StateTint)) g.FillEllipse(b, sx - d - Ui.S(6), (Height - d) / 2f, d, d);
         }
         if (Chevron) Ui.Icon(g, "down", new RectangleF(Width - Ui.S(32), (Height - Ui.S(15)) / 2f, Ui.S(15), Ui.S(15)), Ui.Dim);
         else if (Selected) { float d = Ui.S(17); RectangleF c = new RectangleF(Width - d - Ui.S(10), Ui.S(10), d, d); using (SolidBrush b = new SolidBrush(Tint)) g.FillEllipse(b, c); c.Inflate(-d * .24f, -d * .24f); Ui.Icon(g, "check", c, Ui.Back); }
@@ -309,5 +315,5 @@ class DarkMenu : ToolStripProfessionalRenderer
         public override Color SeparatorDark { get { return Ui.Line; } } public override Color SeparatorLight { get { return Ui.Card; } }
     }
     public DarkMenu() : base(new Colors()) { RoundedEdges = false; }
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled ? Ui.Text : Ui.Dim; base.OnRenderItemText(e); }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled && !(e.Item.Tag is Color) ? Ui.Text : e.Item.Enabled ? (Color)e.Item.Tag : Ui.Dim; base.OnRenderItemText(e); }
 }

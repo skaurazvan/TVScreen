@@ -71,10 +71,10 @@ index f1e320e..33ee6bc 100644
  	if credential == "" {
 diff --git a/cmd/doubletake/scan.go b/cmd/doubletake/scan.go
 new file mode 100644
-index 0000000..34749bf
+index 0000000..b4627f4
 --- /dev/null
 +++ b/cmd/doubletake/scan.go
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +package main
 +
 +import (
@@ -93,7 +93,8 @@ index 0000000..34749bf
 +)
 +
 +// runScan prints one JSON line for each receiver that can show a screen, for
-+// graphical front ends. Every few seconds a new browse starts, so receivers
++// graphical front ends, and repeats it while the receiver keeps answering, so
++// that its absence tells the front end that it went away. Every few seconds a new browse starts, so receivers
 +// that wake up later and changed addresses are noticed too.
 +func runScan(quitOnEOF bool) {
 +	ctx, cancel := context.WithCancel(context.Background())
@@ -108,12 +109,13 @@ index 0000000..34749bf
 +	// Audio-only speakers seen by the full scan stay out of the simple one.
 +	audioOnly := map[string]bool{}
 +	seen := map[string]string{}
++	told := map[string]time.Time{}
 +	report := func(name, model, ip string, port int, id string) {
 +		line, _ := json.Marshal(map[string]any{"name": name, "model": model, "ip": ip, "port": port, "id": id})
 +		mutex.Lock()
 +		defer mutex.Unlock()
-+		if key := strings.ToUpper(id); !audioOnly[key] && seen[key] != string(line) {
-+			seen[key] = string(line)
++		if key := strings.ToUpper(id); !audioOnly[key] && (seen[key] != string(line) || time.Since(told[key]) > 4*time.Second) {
++			seen[key], told[key] = string(line), time.Now()
 +			fmt.Println(string(line))
 +		}
 +	}
@@ -161,10 +163,10 @@ index 0000000..34749bf
 +}
 diff --git a/cmd/doubletake/scan_simple.go b/cmd/doubletake/scan_simple.go
 new file mode 100644
-index 0000000..28b6df6
+index 0000000..7a1b3f5
 --- /dev/null
 +++ b/cmd/doubletake/scan_simple.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,134 @@
 +package main
 +
 +import (
@@ -245,6 +247,9 @@ index 0000000..28b6df6
 +	}
 +	addresses, hosts := map[string]string{}, map[*simpleReceiver]string{}
 +	for _, record := range records {
++		if record.Header().Ttl == 0 {
++			continue // a goodbye
++		}
 +		switch r := record.(type) {
 +		case *dns.SRV:
 +			if x := at(r.Hdr.Name); x != nil {

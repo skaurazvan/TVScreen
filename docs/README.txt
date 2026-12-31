@@ -1,4 +1,4 @@
-TV SCREEN 1.5.1
+TV SCREEN 1.5.2
 Use an Apple TV or a MacBook as a wireless second monitor.
 
 FIRST TIME
@@ -31,6 +31,8 @@ Picture           Full HD, 2.5K or 4K, up to what the TV or Mac accepts. Choose 
                   Text too small? Windows Settings > System > Display > the second monitor > Scale, 150% or more.
 Beside the clock  Minimising or closing the window tucks it away beside the clock; the TV stays connected.
                   Click the icon to open it. Right-click it and choose Exit to close the program.
+Your screens      Every screen that is found is remembered and shows Online or Offline. Click the screen's name for the
+                  list, "Search again" and "Forget the offline screens".
 Updates           When a new version is out, a green bar appears. Press Update: the program downloads it, closes,
                   and opens again. It waits while a screen is connected.
 Program settings  Start with Windows, connect by itself to the last screen, look for updates.

@@ -1,6 +1,12 @@
 # What's new in TV Screen
 
-[Download the newest version](https://github.com/skaurazvan/TVScreen/raw/main/updates/TVScreen-Setup-1.5.1.exe)
+[Download the newest version](https://github.com/skaurazvan/TVScreen/raw/main/updates/TVScreen-Setup-1.5.2.exe)
+
+## 1.5.2
+- Searches for screens every time it starts, and keeps checking while it is open
+- All your screens stay saved, and show Online or Offline
+- If your last screen is off and another one is on, that one is selected
+- "Search again" and "Forget the offline screens" in the list
 
 ## 1.5.1
 - An installer, with TV Screen in the Start menu

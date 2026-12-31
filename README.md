@@ -4,7 +4,7 @@
 
 Use an Apple TV or a MacBook as a wireless second monitor for a Windows PC, or copy the PC's screen to it.
 
-**[Download TV Screen](https://github.com/skaurazvan/TVScreen/raw/main/updates/TVScreen-Setup-1.5.1.exe)** (Windows 10 or 11, 64-bit)
+**[Download TV Screen](https://github.com/skaurazvan/TVScreen/raw/main/updates/TVScreen-Setup-1.5.2.exe)** (Windows 10 or 11, 64-bit)
 
 - Finds the Apple TV or Mac on your network by itself
 - Second monitor or copy of your screen, with sound
